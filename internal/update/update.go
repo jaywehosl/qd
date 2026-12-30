@@ -6,8 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +37,18 @@ func Signed(checksums, sig []byte) bool {
 		return false
 	}
 	return ed25519.Verify(key, checksums, raw)
+}
+
+var tagPattern = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9][a-zA-Z0-9._+-]*)?$`)
+
+func verifyRelease(tag string, sums, sig []byte) error {
+	if !Signed(sums, sig) {
+		return fmt.Errorf("%w: the release is not signed with the update key", ErrCorrupt)
+	}
+	if held, _ := SumOf(sums, Label); held != tag || !ValidTag(tag) {
+		return fmt.Errorf("%w: the release is signed as %q, not as %s", ErrCorrupt, held, tag)
+	}
+	return nil
 }
 
 func Older(a, b string) bool {
@@ -105,7 +117,7 @@ func Releases(ctx context.Context, hc *http.Client) ([]Release, error) {
 
 	out := []Release{}
 	for _, r := range listed {
-		if r.Draft || r.Tag == "" {
+		if r.Draft || !ValidTag(r.Tag) {
 			continue
 		}
 		one := Release{Tag: r.Tag, Published: r.Published}
@@ -122,16 +134,19 @@ func Releases(ctx context.Context, hc *http.Client) ([]Release, error) {
 			}
 		}
 		if sums != "" && sig != "" {
-			if held, ok := verified.Load(r.Tag + key); ok {
-				one.Signed = held.(bool)
+			key = r.Tag + ":" + key
+			if _, ok := verified.Load(key); ok {
+				one.Signed = true
 			} else {
 				body, err1 := get(ctx, hc, sums)
 				mark, err2 := get(ctx, hc, sig)
 				if err1 != nil || err2 != nil {
 					return nil, fmt.Errorf("%s: could not read its signature: %v %v", r.Tag, err1, err2)
 				}
-				one.Signed = Signed(body, mark)
-				verified.Store(r.Tag+key, one.Signed)
+				one.Signed = verifyRelease(r.Tag, body, mark) == nil
+				if one.Signed {
+					verified.Store(key, true)
+				}
 			}
 		}
 		out = append(out, one)
@@ -161,7 +176,7 @@ func get(ctx context.Context, hc *http.Client, url string) ([]byte, error) {
 	if rsp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("%s: %s", url, rsp.Status)
 	}
-	return io.ReadAll(io.LimitReader(rsp.Body, 4<<20))
+	return readLimited(rsp.Body, 4<<20)
 }
 
 const (
@@ -190,7 +205,7 @@ func Judge(own, build, target string, releases []string, dev, core bool) Verdict
 		return Current
 	case build == "core" && core:
 		return Current
-	case !valid(own):
+	case !ValidTag(own):
 		if dev {
 			return Current
 		}
@@ -198,19 +213,15 @@ func Judge(own, build, target string, releases []string, dev, core bool) Verdict
 	case !Older(own, target):
 		return Current
 	}
-	gap := 0
 	for _, tag := range releases {
-		if Older(own, tag) && !Older(target, tag) {
-			gap++
+		if ValidTag(tag) && Older(own, tag) && Older(tag, target) {
+			return Required
 		}
 	}
-	if gap <= 1 {
-		return Behind
-	}
-	return Required
+	return Behind
 }
 
-func valid(tag string) bool {
+func ValidTag(tag string) bool {
 	_, _, ok := parse(tag)
-	return ok
+	return ok && tagPattern.MatchString(tag)
 }

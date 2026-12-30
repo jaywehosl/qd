@@ -20,6 +20,7 @@ import (
 
 	"github.com/jaywehosl/qd/internal/clientapi"
 	"github.com/jaywehosl/qd/internal/clientstate"
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/pace"
 	"github.com/jaywehosl/qd/internal/qdcrypt"
 	"github.com/jaywehosl/qd/internal/qsrv/uplink/quicconn"
@@ -123,6 +124,7 @@ func runClient(opts runOptions) error {
 		MTU:     mtu,
 		Workers: opts.Readers,
 		Tickets: db.Tickets(),
+		History: db,
 		DNS:     opts.DNS,
 		Adblock: adblock.On,
 		Token: func() string {
@@ -161,6 +163,10 @@ func runClient(opts runOptions) error {
 					return
 				}
 				err = api.Reconnect()
+				if fault.Of(err) == fault.NoEntry {
+					tun.wanted.Store(false)
+					return
+				}
 				if err == nil {
 					return
 				}
@@ -190,15 +196,14 @@ func runClient(opts runOptions) error {
 	if !embedded {
 		admin = newAdminUI(key, db)
 	}
-	api.OnImport = func() {
+	api.OnSubscriptionChanged = func() {
 		if admin != nil {
 			admin.SetKey(api.Key())
 		}
-		go api.Greet()
 	}
 	go api.Greet()
 
-	ui, err := startLocalUI(opts.UIHost, opts.UIPort, withSetup(api.Routes(), db, tun), admin, func() bool {
+	ui, err := startLocalUI(opts.UIHost, opts.UIPort, withSetup(admin.WithSetup(api.Routes(), api.Import), db, tun), admin, func() bool {
 		sub, err := db.Subscription()
 		return err == nil && sub.Admin
 	})
@@ -233,7 +238,6 @@ func runClient(opts runOptions) error {
 	}
 
 	stop := make(chan struct{})
-	go collectSamples(db, tun, stop)
 	go api.KeepFresh(stop)
 	go api.KeepProbing(stop, 60*time.Second)
 	if !embedded {
@@ -279,7 +283,7 @@ func runClient(opts runOptions) error {
 		db.SetValue(resumeKey, "")
 	}
 	if (opts.Connect || resume != "" || behaviour == "connect" || behaviour == "openConnect") && sub.Imported {
-		if err := api.Connect(); err != nil && !errors.Is(err, clientapi.ErrStopped) {
+		if err := api.Connect(); err != nil && !errors.Is(err, clientapi.ErrStopped) && fault.Of(err) != fault.NoEntry {
 			fmt.Printf("connect  %v, trying again until the network lets it\n", err)
 			tun.wanted.Store(true)
 			go tun.cfg.Lost()

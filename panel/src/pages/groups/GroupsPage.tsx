@@ -25,20 +25,21 @@ import {
 } from '@/components/ds';
 import { useTheme } from '@/hooks/useTheme';
 import { usePageTitle } from '@/hooks/usePageTitle';
-import { useEntrypoints } from '@/hooks/useClients';
+import { useAllClients, useEntrypoints } from '@/hooks/useClients';
 import { HttpUtil } from '@/utils';
 import { keys } from '@/api/queryKeys';
 import { getMessage } from '@/utils/messageBus';
 import { LazyMount } from '@/components/utility';
 import {
-  ClientRecordListSchema,
   GroupSummaryListSchema,
-  type ClientRecord,
   type GroupSummary,
 } from '@/schemas/client';
 import { parseMsg } from '@/utils/zodValidate';
 import { phone } from '@/lib/phone';
-import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { useCompactAdmin } from '@/hooks/useMediaQuery';
+import { AdminSearch } from '@/components/ui/AdminSearch';
+import { useEditBase } from '@/hooks/useEditBase';
+import { faultDetail } from '@/lib/notice';
 
 const GroupEditModal = lazy(() => import('./GroupEditModal'));
 
@@ -49,6 +50,7 @@ async function fetchGroups(): Promise<GroupSummary[]> {
 }
 
 interface ConfirmState {
+  group: GroupSummary;
   title: string;
   content: string;
   okText: string;
@@ -61,7 +63,8 @@ export default function GroupsPage() {
   const { isDark, isUltra } = useTheme();
   const queryClient = useQueryClient();
 
-  const entrypoints = useEntrypoints();
+  const entryQuery = useEntrypoints();
+  const entrypoints = useMemo(() => entryQuery.data ?? [], [entryQuery.data]);
 
   const groupsQuery = useQuery({ queryKey: keys.clients.groups(), queryFn: fetchGroups });
   const groups = useMemo(() => groupsQuery.data ?? [], [groupsQuery.data]);
@@ -71,35 +74,34 @@ export default function GroupsPage() {
 
   const invalidate = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: keys.clients.root() });
+    queryClient.invalidateQueries({ queryKey: keys.entrypoints() });
   }, [queryClient]);
 
   const createMut = useMutation({
-    mutationFn: (body: { tag: string }) => HttpUtil.post('/panel/api/clients/groups/save', body, { silent: true }),
+    mutationFn: (body: { tag: string; editBase: string }) => HttpUtil.post('/panel/api/clients/groups/save', body, { silent: true }),
     onSuccess: (msg) => { if (msg?.success) invalidate(); },
   });
-  const deleteMut = useMutation({
-    mutationFn: (body: { id: number }) => HttpUtil.post('/panel/api/clients/groups/delete', body, { silent: true }),
+  const { mutateAsync: deleteGroup } = useMutation({
+    mutationFn: ({ id, uid, editBase }: GroupSummary) => HttpUtil.post('/panel/api/clients/groups/delete', { id, uid, editBase }, { silent: true }),
     onSuccess: (msg) => { if (msg?.success) invalidate(); },
   });
 
 
   const [createOpen, setCreateOpen] = useState(false);
+  const fallbackBase = useEditBase(createOpen);
+  const currentBase = groups[0]?.editBase ?? entrypoints[0]?.editBase;
+  const [createBase, setCreateBase] = useState<string>();
+  const createStale = createOpen && createBase !== currentBase;
+  const [search, setSearch] = useState('');
   const [createName, setCreateName] = useState('');
   const [editOpen, setEditOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<GroupSummary | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const confirmStale = !!confirm && (!confirm.group.uid || !confirm.group.editBase || !groups.some((g) =>
+    g.id === confirm.group.id && g.uid === confirm.group.uid && g.editBase === confirm.group.editBase));
 
-  const allClientsQuery = useQuery<ClientRecord[]>({
-    queryKey: keys.clients.all(),
-    queryFn: async () => {
-      const msg = await HttpUtil.get('/panel/api/clients/list', undefined, { silent: true });
-      if (!msg?.success) throw new Error(msg?.msg || 'Failed to load clients');
-      return parseMsg(msg, ClientRecordListSchema, 'clients/list').obj ?? [];
-    },
-    enabled: editOpen,
-    staleTime: 30_000,
-  });
+  const allClientsQuery = useAllClients(editOpen);
   const allClients = useMemo(() => allClientsQuery.data ?? [], [allClientsQuery.data]);
 
   const inboundLabel = useMemo(() => {
@@ -115,42 +117,44 @@ export default function GroupsPage() {
   const message = getMessage();
 
   function runConfirm() {
-    if (!confirm) return;
+    if (!confirm || confirmBusy || confirmStale) return;
     setConfirmBusy(true);
     Promise.resolve(confirm.onOk())
       .finally(() => { setConfirmBusy(false); setConfirm(null); });
   }
 
-  function openCreate() { setCreateName(''); setCreateOpen(true); }
+  function openCreate() { setCreateBase(currentBase); setCreateName(''); setCreateOpen(true); }
 
   async function confirmCreate() {
+    if (createMut.isPending || createStale) return;
     const name = createName.trim();
     if (!name) return;
     if (groups.some((g) => g.tag.toLowerCase() === name.toLowerCase())) {
       message.error(t('pages.groups.renameCollision', { name }));
       return;
     }
-    const msg = await createMut.mutateAsync({ tag: name });
+    const msg = await createMut.mutateAsync({ tag: name, editBase: createBase ?? fallbackBase() });
     if (msg?.success) { message.success(t('pages.groups.createSuccess', { name })); setCreateOpen(false); }
     else if (msg?.msg) message.error(msg.msg);
   }
 
   function openEdit(g: GroupSummary) { setEditTarget(g); setEditOpen(true); }
 
-  function onDelete(g: GroupSummary) {
+  const onDelete = useCallback((g: GroupSummary) => {
     setConfirm({
+      group: g,
       title: t('pages.groups.deleteConfirmTitle', { name: g.tag }),
       content: t('pages.groups.deleteConfirmContent', { count: g.clientCount }),
       okText: t('delete'),
       onOk: async () => {
-        const msg = await deleteMut.mutateAsync({ id: g.id });
+        const msg = await deleteGroup(g);
         if (msg?.success) {
           const affected = (msg.obj as { affected?: number } | undefined)?.affected ?? 0;
           message.success(t('pages.groups.deleteSuccess', { count: affected }));
         } else if (msg?.msg) message.error(msg.msg);
       },
     });
-  }
+  }, [t, message, deleteGroup]);
 
   const columns = useMemo<ColumnDef<GroupSummary, unknown>[]>(() => [
     {
@@ -196,9 +200,13 @@ export default function GroupsPage() {
         </Tag>
       ),
     },
-  ], [t, groups, inboundLabel]);
+  ], [t, inboundLabel, onDelete]);
 
-  const { isMobile } = useMediaQuery();
+  const isMobile = useCompactAdmin();
+  const query = search.trim().toLowerCase();
+  const visible = query && isMobile ? groups.filter((group) =>
+    group.tag.toLowerCase().includes(query) ||
+    group.entrypointIds?.some((id) => inboundLabel(id).toLowerCase().includes(query))) : groups;
 
   const pageClass = ['groups-page', isDark && 'is-dark', isUltra && 'is-ultra'].filter(Boolean).join(' ');
 
@@ -239,28 +247,30 @@ export default function GroupsPage() {
             {isMobile ? (
               <Card flush>
                 <div className="mc-head">
-                  <span>{t('pages.groups.totalGroups')}: {totalGroups}</span>
+                  <AdminSearch label={t('adminSearch.groups')} value={search} onChange={setSearch} />
                   <button type="button" className="mc-add" aria-label={t('pages.groups.addGroup')} onClick={openCreate}>
                     <PlusOutlined />
                   </button>
                 </div>
                 <div className="mc-list">
-                  {groups.length === 0 && (
+                  {visible.length === 0 && (
                     <div className="card-empty"><TagsOutlined style={{ fontSize: 28, opacity: 0.5 }} /><div>{t('noData')}</div></div>
                   )}
-                  {groups.map((g) => {
+                  {visible.map((g) => {
                     const ids = g.entrypointIds ?? [];
                     return (
-                      <div key={g.id} className="mc is-tap is-plain" onClick={() => openEdit(g)}>
-                        <div className="mc__body">
-                          <span className="mc__name">{g.tag}</span>
-                          <span className="mc__sub">
-                            <span className={ids.length ? 'is-group' : ''}>{ids.length ? ids.map(inboundLabel).join(', ') : t('pages.groups.noEntrypoints', { defaultValue: 'No entry points' })}</span>
-                            <span>{t('pages.groups.clientCount')}: {g.clientCount || 0}</span>
+                      <div key={g.uid || g.id} className="mc is-plain">
+                        <button type="button" className="mc__open" onClick={() => openEdit(g)}>
+                          <span className="mc__body">
+                            <span className="mc__name">{g.tag}</span>
+                            <span className="mc__sub">
+                              <span className={ids.length ? 'is-group' : ''}>{ids.length ? ids.map(inboundLabel).join(', ') : t('pages.groups.noEntrypoints', { defaultValue: 'No entry points' })}</span>
+                              <span>{t('pages.groups.clientCount')}: {g.clientCount || 0}</span>
+                            </span>
                           </span>
-                        </div>
-                        <span className="mc__end" onClick={(e) => e.stopPropagation()}>
-                          <button type="button" className="mc-icon is-danger" aria-label={t('pages.groups.deleteGroupOnly')} onClick={() => onDelete(g)}>
+                        </button>
+                        <span className="mc__end">
+                          <button type="button" className="mc-icon is-danger" aria-label={`${t('pages.groups.deleteGroupOnly')} · ${g.tag}`} onClick={() => onDelete(g)}>
                             <DeleteOutlined />
                           </button>
                         </span>
@@ -275,7 +285,7 @@ export default function GroupsPage() {
                 <DataTable
                   data={groups}
                   columns={columns}
-                  getRowId={(g) => String(g.id)}
+                  getRowId={(g) => g.uid || String(g.id)}
                   empty={
                     <>
                       <TagsOutlined style={{ fontSize: 28 }} />
@@ -294,14 +304,17 @@ export default function GroupsPage() {
           onOpenChange={setCreateOpen}
           title={t('pages.groups.addGroup')}
           okText={t('create')}
+          okDisabled={createStale || !createName.trim()}
           confirmLoading={createMut.isPending}
           onOk={confirmCreate}
         >
+          {createStale && <p className="ms-error" role="alert">{faultDetail('A106', t, t('editConflict'))}</p>}
           <Field label={t('pages.groups.groupTag')}>
             <Input
               value={createName}
+              disabled={createMut.isPending}
               onChange={(e) => setCreateName(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && confirmCreate()}
+              onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && confirmCreate()}
               placeholder={t('pages.clients.groupPlaceholder')}
               autoFocus={!phone()}
             />
@@ -313,11 +326,13 @@ export default function GroupsPage() {
           onOpenChange={(o) => !o && setConfirm(null)}
           title={confirm?.title ?? ''}
           okText={confirm?.okText ?? t('delete')}
+          okDisabled={confirmStale}
           okDanger
           confirmLoading={confirmBusy}
           onOk={runConfirm}
         >
           <p style={{ margin: 0 }}>{confirm?.content}</p>
+          {confirmStale && <p className="ms-error" role="alert">{faultDetail('A106', t, t('editConflict'))}</p>}
         </Dialog>
 
         <LazyMount when={editOpen}>
@@ -327,6 +342,9 @@ export default function GroupsPage() {
             groups={groups}
             entrypoints={entrypoints}
             clients={allClients}
+            loading={allClientsQuery.isPending || entryQuery.isPending}
+            loadError={allClientsQuery.error?.message || entryQuery.error?.message}
+            retry={() => { void allClientsQuery.refetch(); void entryQuery.refetch(); }}
             onClose={() => setEditOpen(false)}
             onSaved={invalidate}
           />

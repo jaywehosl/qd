@@ -2,13 +2,12 @@ package panel
 
 import (
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/qdcrypt"
 	"github.com/jaywehosl/qd/internal/update"
 )
@@ -35,32 +34,34 @@ func (a *API) nodeProbe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	started := time.Now()
-	body, err := a.fleet.Ask(id, "hello", nil)
-	if err != nil {
-		sendOK(w, map[string]any{"status": "offline", "error": err.Error()})
+	var req struct{ UID string }
+	if err := bindBody(r, &req); err != nil {
+		sendFail(w, err)
 		return
 	}
-
-	var info struct {
-		Version string `json:"version"`
+	a.fleet.mu.RLock()
+	n, known := a.fleet.nodes[id]
+	a.fleet.mu.RUnlock()
+	if !known || req.UID != "" && n.UID != req.UID {
+		sendFail(w, fault.New(fault.Changed, "node changed before probe"))
+		return
 	}
-	json.Unmarshal(body, &info)
+	h := a.fleet.inspect(n)
 	sendOK(w, map[string]any{
-		"status":    "online",
-		"latencyMs": int(time.Since(started).Milliseconds()),
-		"version":   info.Version,
+		"status": h.Status, "latencyMs": h.LatencyMs, "version": h.Version,
+		"code": h.Code, "error": h.Error,
 	})
 }
 
 func (a *API) nodeSetEnable(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(lastPathSegment(r.URL.Path))
-	if err != nil {
-		sendFail(w, err)
+	if err != nil || id <= 0 {
+		sendFail(w, fmt.Errorf("invalid node id"))
 		return
 	}
 
 	var body struct {
+		rowRef
 		Enable bool `json:"enable"`
 	}
 	if err := bindBody(r, &body); err != nil {
@@ -68,7 +69,8 @@ func (a *API) nodeSetEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	results, err := a.write("nodes.save", map[string]any{"id": id, "enable": body.Enable})
+	body.ID = id
+	results, err := a.write(r, "nodes.save", body)
 	if err != nil {
 		sendFailWith(w, err, results)
 		return
@@ -77,38 +79,25 @@ func (a *API) nodeSetEnable(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) groupDelete(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		ID int `json:"id"`
-	}
+	var body rowRef
 	if err := bindBody(r, &body); err != nil {
 		sendFail(w, err)
 		return
 	}
 
-	rows, _, err := a.readClients()
+	view, err := a.view()
 	if err != nil {
 		sendFail(w, err)
 		return
 	}
-	ids, err := a.groupIDByTag()
-	if err != nil {
-		sendFail(w, err)
-		return
-	}
-
 	affected := 0
-	for _, row := range rows {
-		if ids[textOf(row["group"])] != body.ID {
-			continue
+	for _, c := range view.Clients {
+		if c.GroupID == body.ID {
+			affected++
 		}
-		if _, err := a.write("clients.save", map[string]any{"id": row["id"], "groupId": 0}); err != nil {
-			sendFail(w, err)
-			return
-		}
-		affected++
 	}
 
-	results, err := a.write("groups.delete", map[string]int{"id": body.ID})
+	results, err := a.write(r, "groups.delete", body)
 	if err != nil {
 		sendFailWith(w, err, results)
 		return
@@ -118,19 +107,18 @@ func (a *API) groupDelete(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) groupMembers(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Group   int   `json:"group"`
-		Clients []int `json:"clients"`
+		EditBase string `json:"editBase"`
+		Group    int    `json:"group"`
+		Clients  []int  `json:"clients"`
 	}
 	if err := bindBody(r, &body); err != nil {
 		sendFail(w, err)
 		return
 	}
 
-	for _, id := range body.Clients {
-		if _, err := a.write("clients.save", map[string]any{"id": id, "groupId": body.Group}); err != nil {
-			sendFail(w, err)
-			return
-		}
+	if results, err := a.write(r, "groups.members", body); err != nil {
+		sendFailWith(w, err, results)
+		return
 	}
 	sendOK(w, map[string]any{"moved": len(body.Clients)})
 }
@@ -147,7 +135,7 @@ func (a *API) clientOp(op string) http.HandlerFunc {
 			return
 		}
 
-		results, err := a.write(op, body)
+		results, err := a.write(r, op, body)
 		if err != nil {
 			sendFailWith(w, err, results)
 			return
@@ -163,10 +151,10 @@ func (a *API) networkKey(w http.ResponseWriter, r *http.Request) {
 		out["adminUuid"] = token
 		tag := a.fleet.Tag()
 		if tag == "" {
-			if rows, _, err := a.readClients(); err == nil {
-				for _, row := range rows {
-					if textOf(row["uuid"]) == token {
-						tag = textOf(row["tag"])
+			if view, err := a.view(); err == nil {
+				for _, row := range view.Clients {
+					if row.UUID == token {
+						tag = row.Tag
 						break
 					}
 				}
@@ -179,17 +167,21 @@ func (a *API) networkKey(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) resetTraffic(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.Atoi(lastPathSegment(r.URL.Path))
-
-	rows, _, err := a.readClients()
-	if err != nil {
+	var ref rowRef
+	if err := bindBody(r, &ref); err != nil {
 		sendFail(w, err)
 		return
 	}
 
+	view, err := a.view()
+	if err != nil {
+		sendFail(w, err)
+		return
+	}
 	wanted := []uint32{}
-	for _, row := range rows {
-		if int(numberOf(row["id"])) == id && textOf(row["uuid"]) != "" {
-			wanted = append(wanted, qdcrypt.SessionID(textOf(row["uuid"])))
+	for _, c := range view.Clients {
+		if c.ID == id && c.UUID != "" {
+			wanted = append(wanted, qdcrypt.SessionID(c.UUID))
 		}
 	}
 	if len(wanted) == 0 {
@@ -197,14 +189,12 @@ func (a *API) resetTraffic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	for _, node := range a.fleet.Live() {
-		if _, err := a.fleet.Ask(node.ID, "sessions.reset", map[string]any{"sessions": wanted}); err != nil {
-			sendFail(w, err)
-			return
-		}
+	results, err := a.write(r, "sessions.reset", map[string]any{"sessions": wanted, "clientId": id, "uid": ref.UID, "editBase": ref.EditBase})
+	if err != nil {
+		sendFailWith(w, err, results)
+		return
 	}
-	a.cache.forget()
-	sendOK(w, map[string]any{"reset": len(wanted)})
+	sendOK(w, map[string]any{"reset": len(wanted), "nodes": results})
 }
 
 func numberOf(v any) float64 {

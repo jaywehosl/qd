@@ -39,6 +39,17 @@ config file and the rest of what it needs from the network database.
 Bringing a node up:
   -init               write a first-node database and exit; see -help-init
 
+Moving a node while keeping its domain:
+  -migrate-out FILE   take a consistent copy of the running database
+  -migrate-in FILE -address HOST [-node-id N]
+                      preview a node export or panel backup on a new server
+  -confirm-migration TOKEN -cert FILE -key-file FILE
+                      repeat the preview command with these options to install
+
+Use the full export to keep local history. A panel backup carries configuration.
+Keep the file private and compare its SHA-256 after transfer. Changes made after
+export are excluded. Stop the old node before serving the new one.
+
 Running it afterwards:
   -status             what this node is, whether it serves, and what it sees
   -restart            restart the service without touching the machine

@@ -3,6 +3,7 @@ package qdmobile
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"log"
 	"net/netip"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/jaywehosl/qd/internal/clientdns"
 	"github.com/jaywehosl/qd/internal/clientstate"
 	"github.com/jaywehosl/qd/internal/domainroute"
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/panel"
 	"github.com/jaywehosl/qd/internal/qcli"
 	"github.com/jaywehosl/qd/internal/qcli/packet"
@@ -45,6 +47,8 @@ type Protector interface {
 }
 
 type Host interface {
+	Seal(binding string, data []byte) ([]byte, error)
+	Unseal(binding string, data []byte) ([]byte, error)
 	Establish(plan string) int
 	Teardown()
 	Note(text string)
@@ -77,6 +81,8 @@ type Client struct {
 	profile   atomic.Pointer[string]
 	netTag    string
 	pathTag   string
+	pathCheck *pathCheck
+	migrateMu sync.Mutex
 	quit      chan struct{}
 
 	running  bool
@@ -189,19 +195,6 @@ func (c *Client) Import(uri string) error {
 		return err
 	}
 	say("import: link taken")
-
-	settings, err := c.db.Settings()
-	if err != nil {
-		return err
-	}
-	if raw, err := hex.DecodeString(settings.NetworkKey); err == nil && len(raw) == qdcrypt.KeySize {
-		var k qdcrypt.Key
-		copy(k[:], raw)
-		c.mu.Lock()
-		c.key = &k
-		c.mu.Unlock()
-		c.tellWire()
-	}
 	return nil
 }
 
@@ -213,6 +206,9 @@ func (c *Client) Imported() bool {
 func (c *Client) Connect() error {
 	err := c.api.Connect()
 	c.settle(err)
+	if err != nil && !errors.Is(err, clientapi.ErrStopped) {
+		return errors.New(string(fault.Connection(err)))
+	}
 	return err
 }
 

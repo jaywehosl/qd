@@ -12,6 +12,7 @@ import (
 	"github.com/jaywehosl/qd/internal/clientdns"
 	"github.com/jaywehosl/qd/internal/clientrun"
 	"github.com/jaywehosl/qd/internal/clientstate"
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/pace"
 	"github.com/jaywehosl/qd/internal/peers"
 	"github.com/jaywehosl/qd/internal/qcli"
@@ -52,6 +53,7 @@ func (c *Client) carry(servers []string, session uint32) error {
 	round, giveUp := context.WithCancel(context.Background())
 	c.mu.Lock()
 	c.dialing = giveUp
+	startTag := c.netTag
 	c.mu.Unlock()
 
 	defer func() {
@@ -62,7 +64,9 @@ func (c *Client) carry(servers []string, session uint32) error {
 
 	c.relays.Renew()
 	relays, relayOnly := c.relays.Now()
+	var active *qcli.Tunnel
 	held, err := clientrun.Carry(round, clientrun.Plan{
+		Record: c.db.Recorder(),
 		Dial: qcli.Options{
 			Relays:    relays,
 			RelayOnly: relayOnly,
@@ -100,6 +104,7 @@ func (c *Client) carry(servers []string, session uint32) error {
 			},
 		},
 		Source: func(ctx context.Context, live *qcli.Tunnel) (packet.Source, error) {
+			active = live
 			six, _ := live.Six()
 			fd, err := c.hold(live.Assigned()[0], six, localMTU, live.Peers())
 			if err != nil {
@@ -107,7 +112,7 @@ func (c *Client) carry(servers []string, session uint32) error {
 			}
 			return tun.Open(fd)
 		},
-		Lost: func(error) { c.lost() },
+		Lost: func(error) { c.lost(active, nil) },
 		Ride: func(live *qcli.Tunnel) func() {
 			return c.wire().Ride(live.Endpoint(), live.Carrier(), live.Alive, live.Sign)
 		},
@@ -121,8 +126,11 @@ func (c *Client) carry(servers []string, session uint32) error {
 	c.mu.Lock()
 	c.stop, c.live, c.liveStop, c.session, c.running = held.Halt, held.Live, held.Quit, session, true
 	c.carried = carried
-	c.pathTag = c.netTag
-	orphaned.Store(false)
+	c.pathTag = startTag
+	if startTag == "" {
+		c.pathTag = c.netTag
+	}
+	check := c.nextCheckLocked()
 	c.dns, c.server, c.gone = held.DNS, held.Endpoint, held.Gone
 	c.src = held.Source
 	c.mu.Unlock()
@@ -131,7 +139,10 @@ func (c *Client) carry(servers []string, session uint32) error {
 	say("carry: datagram limit %d with mtu %d", held.Live.DatagramLimit(), mtu)
 
 	go c.announce("join")
-	go c.watch(held.Ctx, held.Halt)
+	go c.watch(held.Ctx, held.Halt, held.Live)
+	if check.tag != "" && check.tag != startTag {
+		go c.follow(check)
+	}
 
 	return nil
 }
@@ -147,17 +158,23 @@ func (c *Client) stopCarry() {
 		giveUp()
 	}
 
+	c.stopCurrent(nil, nil)
+}
+
+func (c *Client) stopCurrent(expected *qcli.Tunnel, check *pathCheck) bool {
 	c.turn.Lock()
 	defer c.turn.Unlock()
 
 	c.mu.Lock()
-	if !c.running {
+	if !c.running || expected != nil && c.live != expected || check != nil && c.pathCheck != check {
 		c.mu.Unlock()
-		return
+		return false
 	}
 	stop, live, cancel, dns, gone := c.stop, c.live, c.liveStop, c.dns, c.gone
 	src := c.src
 	c.running = false
+	c.pathTag = ""
+	c.nextCheckLocked()
 	c.stop, c.live, c.liveStop, c.dns, c.src = nil, nil, nil, nil, nil
 	c.mu.Unlock()
 
@@ -172,7 +189,7 @@ func (c *Client) stopCarry() {
 	}
 	dns.Close()
 	if live == nil {
-		return
+		return true
 	}
 
 	go func() {
@@ -183,13 +200,17 @@ func (c *Client) stopCarry() {
 				say("carry: the data path did not stop in time")
 			}
 		}
+		c.migrateMu.Lock()
 		live.Close()
+		c.migrateMu.Unlock()
 	}()
+	return true
 }
 
-func (c *Client) lost() {
-	c.stopCarry()
-	c.comeBack()
+func (c *Client) lost(live *qcli.Tunnel, check *pathCheck) {
+	if live != nil && c.stopCurrent(live, check) {
+		c.comeBack()
+	}
 }
 
 var (
@@ -216,6 +237,10 @@ func (c *Client) comeBack() {
 			return
 		}
 		err = c.api.Reconnect()
+		if fault.Of(err) == fault.NoEntry {
+			c.wanted.Store(false)
+			return
+		}
 		if err == nil {
 			return
 		}

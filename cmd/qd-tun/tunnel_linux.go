@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/qcli"
 	"github.com/jaywehosl/qd/internal/qcli/guard"
 	"github.com/jaywehosl/qd/internal/qcli/packet"
@@ -73,7 +74,7 @@ func keepAside(fresh []netip.Prefix) {
 
 func (t *tunnel) opener() (sourceOpener, error) {
 	if os.Geteuid() != 0 {
-		return nil, errors.New("the tunnel needs root; run it as the qd-client service")
+		return nil, fault.New(fault.Tunnel, "the tunnel needs root; run it as the qd-client service")
 	}
 	clearRules()
 	restoreDNS()

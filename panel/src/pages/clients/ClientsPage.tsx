@@ -5,11 +5,11 @@ import {
   CloseCircleOutlined,
   DeleteOutlined,
   EditOutlined,
+  FilterOutlined,
   InfoCircleOutlined,
   LockOutlined,
   PlusOutlined,
   RetweetOutlined,
-  SearchOutlined,
   StopOutlined,
   TeamOutlined,
   WarningOutlined,
@@ -21,7 +21,6 @@ import {
   Card,
   DataTable,
   Dialog,
-  Input,
   Pagination,
   Popover,
   Select,
@@ -36,21 +35,22 @@ import {
 } from '@/components/ds';
 import { Spin } from '@/components/ui';
 import { useTheme } from '@/hooks/useTheme';
-import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { useCompactAdmin } from '@/hooks/useMediaQuery';
 import { useHold } from '@/hooks/useHold';
+import { AdminSearch } from '@/components/ui/AdminSearch';
 import { useWebSocket } from '@/hooks/useWebSocket';
 import { cellOf } from '@/components/ui';
 import { useClients, type ClientRecord, type ClientStatus } from '@/hooks/useClients';
 import { IntlUtil, SizeFormatter } from '@/utils';
 import { getMessage } from '@/utils/messageBus';
+import { faultDetail } from '@/lib/notice';
 import { LazyMount } from '@/components/utility';
 const ClientFormModal = lazy(() => import('./ClientFormModal'));
 const ClientInfoModal = lazy(() => import('./ClientInfoModal'));
 const BlockedDevicesModal = lazy(() => import('./BlockedDevicesModal'));
 const FILTER_STATE_KEY = 'clientsFilterState';
-const DISABLED_PAGE_SIZE = 200;
 
-type Presence = 'online' | 'offline' | 'expiring' | 'expired' | 'disabled';
+type Presence = 'online' | 'offline' | 'expiring' | 'expired' | 'disabled' | 'unknown';
 
 interface ViewState {
   search: string;
@@ -65,7 +65,7 @@ function readViewState(): ViewState {
     return {
       search: typeof raw.search === 'string' ? raw.search : '',
       group: typeof raw.group === 'string' ? raw.group : '',
-      status: typeof raw.status === 'string' ? raw.status : '',
+      status: ['', 'online', 'active', 'expiring', 'expired', 'disabled'].includes(raw.status) ? raw.status : '',
       sort: typeof raw.sort === 'string' ? raw.sort : '',
     };
   } catch {
@@ -86,6 +86,7 @@ const SORT_OPTIONS: { value: string; column: string; order: 'ascend' | 'descend'
 const DEFAULT_SORT = SORT_OPTIONS[0];
 
 interface ConfirmState {
+  editBase?: string;
   title: string;
   content: string;
   okText: string;
@@ -95,30 +96,9 @@ interface ConfirmState {
 export default function ClientsPage() {
   const { t } = useTranslation();
   const { isDark, isUltra } = useTheme();
-  const { isMobile } = useMediaQuery();
+  const isMobile = useCompactAdmin();
   const message = getMessage();
-
-  const {
-    clients, total, filtered, summary, allGroups,
-    setQuery, onlines, loading, refreshing, fetched, fetchError,
-    expireDiff, pageSize,
-    create, update, remove, resetTraffic, setEnable,
-    applyTrafficEvent, applyClientStatsEvent,
-    refresh,
-  } = useClients();
-
-  useWebSocket({ traffic: applyTrafficEvent, client_stats: applyClientStatsEvent });
-
-  const [formOpen, setFormOpen] = useState(false);
-  const [editingClient, setEditingClient] = useState<ClientRecord | null>(null);
-  const [infoOpen, setInfoOpen] = useState(false);
-  const hold = useHold();
-  const [statsOpen, setStatsOpen] = useState(false);
-  const [blockedOpen, setBlockedOpen] = useState(false);
-  const [infoId, setInfoId] = useState<number | null>(null);
-  const infoClient = useMemo(() => clients.find((c) => c.id === infoId) ?? null, [clients, infoId]);
-
-  const initial = readViewState();
+  const [initial] = useState(readViewState);
   const [searchKey, setSearchKey] = useState(initial.search);
   const [group, setGroup] = useState(initial.group);
   const [status, setStatus] = useState<ClientStatus>(initial.status);
@@ -126,66 +106,89 @@ export default function ClientsPage() {
   const [sortColumn, setSortColumn] = useState(initialSort.column);
   const [sortOrder, setSortOrder] = useState<'ascend' | 'descend'>(initialSort.order);
   const [currentPage, setCurrentPage] = useState(1);
-  const [tablePageSize, setTablePageSize] = useState(25);
+  const [sizeOverride, setSizeOverride] = useState(0);
   const [debouncedSearch, setDebouncedSearch] = useState(searchKey);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+
+  const {
+    clients, total, filtered, summary, allGroups, editBase,
+    onlines, loading, refreshing, fetched, fetchError,
+    expireDiff, pageSize: tablePageSize,
+    create, update, remove, resetTraffic, setEnable,
+    applyTrafficEvent, applyClientStatsEvent,
+    refresh,
+  } = useClients({
+    page: currentPage, pageSize: sizeOverride, search: debouncedSearch, group,
+    status, sort: sortColumn, order: sortOrder,
+  });
+
+  useWebSocket({ traffic: applyTrafficEvent, client_stats: applyClientStatsEvent });
+
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingClient, setEditingClient] = useState<ClientRecord | null>(null);
+  const [createBase, setCreateBase] = useState<string>();
+  const [infoOpen, setInfoOpen] = useState(false);
+  const hold = useHold();
+  const [statsOpen, setStatsOpen] = useState(false);
+  const [blockedOpen, setBlockedOpen] = useState(false);
+  const [infoUid, setInfoUid] = useState<string>();
+  const infoClient = useMemo(() => clients.find((c) => c.uid && c.uid === infoUid) ?? null, [clients, infoUid]);
 
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const confirmStale = !!confirm && (!editBase || confirm.editBase !== editBase);
   function runConfirm() {
-    if (!confirm) return;
+    if (!confirm || confirmBusy || confirmStale) return;
     setConfirmBusy(true);
     Promise.resolve(confirm.onOk()).finally(() => { setConfirmBusy(false); setConfirm(null); });
   }
 
   useEffect(() => {
-    localStorage.setItem(FILTER_STATE_KEY, JSON.stringify({
-      search: searchKey, group, status, sort: `${sortColumn}:${sortOrder}`,
-    }));
-  }, [searchKey, group, status, sortColumn, sortOrder]);
+    try {
+      localStorage.setItem(FILTER_STATE_KEY, JSON.stringify({
+        search: debouncedSearch, group, status, sort: `${sortColumn}:${sortOrder}`,
+      }));
+    } catch { return; }
+  }, [debouncedSearch, group, status, sortColumn, sortOrder]);
 
   useEffect(() => {
-    const handle = window.setTimeout(() => setDebouncedSearch(searchKey), 300);
+    if (searchKey === debouncedSearch) return;
+    const handle = window.setTimeout(() => { setCurrentPage(1); setDebouncedSearch(searchKey); }, searchKey ? 240 : 0);
     return () => window.clearTimeout(handle);
-  }, [searchKey]);
-
-  useEffect(() => { setCurrentPage(1); }, [debouncedSearch, group, status, sortColumn, sortOrder]);
+  }, [searchKey, debouncedSearch]);
 
   useEffect(() => {
-    setQuery({
-      page: currentPage,
-      pageSize: tablePageSize,
-      search: debouncedSearch,
-      group,
-      status,
-      sort: sortColumn,
-      order: sortOrder,
-    });
-  }, [setQuery, currentPage, tablePageSize, debouncedSearch, group, status, sortColumn, sortOrder]);
-
-  useEffect(() => { setTablePageSize(pageSize > 0 ? pageSize : DISABLED_PAGE_SIZE); }, [pageSize]);
+    if (loading || !fetched || fetchError) return;
+    const last = Math.max(1, Math.ceil(filtered / tablePageSize));
+    if (currentPage > last) setCurrentPage(last);
+    if (infoOpen && !infoClient) setInfoOpen(false);
+  }, [currentPage, filtered, tablePageSize, loading, fetched, fetchError, infoOpen, infoClient]);
 
   const onlineSet = useMemo(() => new Set(onlines), [onlines]);
+  const sessionsKnown = summary.sessionsKnown !== false;
+  const onlineCount = sessionsKnown ? summary.online.length : '—';
 
   const presence = useCallback((row: ClientRecord): Presence => {
     const now = Date.now();
     const expiry = row.expiryAt ?? 0;
     if (expiry > 0 && expiry <= now) return 'expired';
     if (!row.enable) return 'disabled';
-    if (onlineSet.has(row.tag)) return 'online';
+    if (sessionsKnown && onlineSet.has(row.tag)) return 'online';
     if (expiry > 0 && expiry - now < expireDiff) return 'expiring';
-    return 'offline';
-  }, [onlineSet, expireDiff]);
+    return sessionsKnown ? 'offline' : 'unknown';
+  }, [onlineSet, expireDiff, sessionsKnown]);
 
-  function expiryTone(row: ClientRecord): TagTone {
+  const expiryTone = useCallback((row: ClientRecord): TagTone => {
     const expiry = row.expiryAt ?? 0;
     if (!expiry) return 'primary';
     const now = Date.now();
     if (expiry <= now) return 'danger';
     if (expiry - now < expireDiff) return 'warning';
     return 'success';
-  }
+  }, [expireDiff]);
 
   function trafficLabel(row: ClientRecord) {
+    if (row.traffic === null) return '—';
     const up = row.traffic?.up || 0;
     const down = row.traffic?.down || 0;
     return (
@@ -196,34 +199,35 @@ export default function ClientsPage() {
     );
   }
 
-  async function onToggleEnable(row: ClientRecord, next: boolean) {
-    const msg = await setEnable(row, next);
-    if (!msg?.success) message.error(msg?.msg || t('somethingWentWrong'));
-  }
+  const onToggleEnable = useCallback(async (row: ClientRecord, next: boolean) => {
+    await setEnable(row, next);
+  }, [setEnable]);
 
-  function onAdd() { setEditingClient(null); setFormOpen(true); }
+  function onAdd() { setCreateBase(editBase); setEditingClient(null); setFormOpen(true); }
   function onEdit(row: ClientRecord) { setEditingClient(row); setFormOpen(true); }
 
-  function onDelete(row: ClientRecord) {
+  const onDelete = useCallback((row: ClientRecord) => {
     setConfirm({
+      editBase: row.editBase,
       title: t('pages.clients.deleteConfirmTitle', { email: row.tag }),
       content: t('pages.clients.deleteConfirmContent'),
       okText: t('delete'),
-      onOk: async () => { const msg = await remove(row.id); if (msg?.success) message.success(t('pages.clients.toasts.deleted')); },
+      onOk: async () => { const msg = await remove(row); if (msg?.success) message.success(t('pages.clients.toasts.deleted')); },
     });
-  }
+  }, [t, message, remove]);
 
-  function onResetTraffic(row: ClientRecord) {
+  const onResetTraffic = useCallback((row: ClientRecord) => {
     setConfirm({
+      editBase: row.editBase,
       title: `${t('pages.inbounds.resetTraffic')} — ${row.tag}`,
       content: t('pages.inbounds.resetTrafficContent'),
       okText: t('reset'),
-      onOk: async () => { const msg = await resetTraffic(row.id); if (msg?.success) message.success(t('pages.clients.toasts.trafficReset')); },
+      onOk: async () => { const msg = await resetTraffic(row); if (msg?.success) message.success(t('pages.clients.toasts.trafficReset')); },
     });
-  }
+  }, [t, message, resetTraffic]);
 
   function onShowInfo(row: ClientRecord) {
-    setInfoId(row.id);
+    setInfoUid(row.uid);
     setInfoOpen(true);
   }
 
@@ -253,7 +257,7 @@ export default function ClientsPage() {
       },
       {
         id: 'enable', size: 80, enableSorting: false, header: () => t('pages.clients.enabled'),
-        cell: ({ row }) => <Switch checked={!!row.original.enable} onChange={(next) => onToggleEnable(row.original, next)} />,
+        cell: ({ row }) => <Switch aria-label={`${t('pages.clients.enabled')} · ${row.original.tag}`} checked={!!row.original.enable} onChange={(next) => onToggleEnable(row.original, next)} />,
       },
       {
         id: 'lastOnline', size: 100, header: () => t('pages.clients.online'),
@@ -263,6 +267,7 @@ export default function ClientsPage() {
           const title = `${t('lastOnline')}: ${lastOnline > 0 ? IntlUtil.formatDate(lastOnline) : '-'}`;
           const dot = <span className="state-dot" />;
           switch (presence(record)) {
+            case 'unknown': return '—';
             case 'expired': return <Tooltip title={title}><Tag tone="danger">{dot}{t('depleted')}</Tag></Tooltip>;
             case 'online': return <Tag tone="success">{dot}{t('pages.clients.online')}</Tag>;
             case 'disabled': return <Tag>{dot}{t('disabled')}</Tag>;
@@ -288,7 +293,7 @@ export default function ClientsPage() {
           const tag = row.original.group;
           if (!tag) return <span className="ds-muted">—</span>;
           return (
-            <Tag tone="primary" style={{ cursor: 'pointer', opacity: group === tag ? 0.6 : 1 }} onClick={() => setGroup(tag)}>
+            <Tag tone="primary" style={{ cursor: 'pointer', opacity: group === tag ? 0.6 : 1 }} onClick={() => { setCurrentPage(1); setGroup(tag); }}>
               {tag}
             </Tag>
           );
@@ -313,7 +318,7 @@ export default function ClientsPage() {
       },
     );
     return cols;
-  }, [t, presence, allGroups, group, expireDiff]);
+  }, [t, presence, allGroups, group, expiryTone, onDelete, onResetTraffic, onToggleEnable]);
 
   const sortValue = `${sortColumn}:${sortOrder}`;
   const presetSortValue = SORT_OPTIONS.some((o) => o.value === sortValue) ? sortValue : undefined;
@@ -324,6 +329,7 @@ export default function ClientsPage() {
   );
 
   function onTableSortingChange(next: SortingState) {
+    setCurrentPage(1);
     const first = next[0];
     if (!first) { setSortColumn(DEFAULT_SORT.column); setSortOrder(DEFAULT_SORT.order); return; }
     setSortColumn(first.id);
@@ -335,7 +341,11 @@ export default function ClientsPage() {
     pageSize: tablePageSize,
     total: filtered,
     pageSizeOptions: [10, 25, 50, 100, 200],
-    onChange: (p: number, s: number) => { setCurrentPage(p); if (s !== tablePageSize) setTablePageSize(s); },
+    onChange: (p: number, s: number) => {
+      setCurrentPage(p);
+      if (s !== tablePageSize) setSizeOverride(s);
+      if (isMobile) document.getElementById('client-tools')?.scrollIntoView?.({ block: 'start' });
+    },
   };
 
   const statusOptions: { value: ClientStatus; label: string }[] = [
@@ -347,7 +357,7 @@ export default function ClientsPage() {
     { value: 'disabled', label: t('disabled') },
   ];
 
-  function statWithList(title: string, value: number, icon: React.ReactNode, tags: string[]) {
+  function statWithList(title: string, value: number | string, icon: React.ReactNode, tags: string[]) {
     const stat = <Stat title={title} value={String(value)} prefix={icon} />;
     if (tags.length === 0) return stat;
     return (
@@ -360,6 +370,58 @@ export default function ClientsPage() {
   }
 
   const narrowed = group !== '' || status !== '' || debouncedSearch.trim() !== '';
+  const sorted = sortValue !== DEFAULT_SORT.value;
+  const filters = [group, statusOptions.find((o) => status && o.value === status)?.label,
+    sorted && t(SORT_OPTIONS.find((o) => o.value === sortValue)?.labelKey || 'pages.clients.sortCustom')].filter(Boolean);
+
+  function resetFilters() {
+    setCurrentPage(1);
+    setSearchKey('');
+    setDebouncedSearch('');
+    setGroup('');
+    setStatus('');
+    setSortColumn(DEFAULT_SORT.column);
+    setSortOrder(DEFAULT_SORT.order);
+  }
+
+  const selectors = (
+    <>
+      <div className="toolbar-sort">
+        <Select
+          value={status}
+          placeholder={t('status')}
+          onChange={(value) => { setCurrentPage(1); setStatus(value as ClientStatus); }}
+          options={statusOptions}
+        />
+      </div>
+      {isMobile && (allGroups.length > 0 || group) && (
+        <div className="toolbar-sort">
+          <Select
+            value={group}
+            placeholder={t('pages.clients.group')}
+            onChange={(value) => { setCurrentPage(1); setGroup(value); }}
+            options={[
+              { value: '', label: t('adminSearch.allGroups') },
+              ...Array.from(new Set([...allGroups, group].filter(Boolean)), (value) => ({ value, label: value })),
+            ]}
+          />
+        </div>
+      )}
+      <div className="toolbar-sort">
+        <Select
+          value={presetSortValue}
+          placeholder={t('adminSearch.sort')}
+          onChange={(value) => {
+            const opt = SORT_OPTIONS.find((o) => o.value === value) ?? DEFAULT_SORT;
+            setCurrentPage(1);
+            setSortColumn(opt.column);
+            setSortOrder(opt.order);
+          }}
+          options={SORT_OPTIONS.map((o) => ({ value: o.value, label: t(o.labelKey) }))}
+        />
+      </div>
+    </>
+  );
 
   return (
     <TooltipProvider>
@@ -379,7 +441,7 @@ export default function ClientsPage() {
             <Card>
               {isMobile ? (
                 <button type="button" className={`ds-stats-grid is-fold${statsOpen ? ' is-open' : ''}`} aria-expanded={statsOpen} onClick={() => setStatsOpen(!statsOpen)}>
-                  <Stat title={t('online')} value={String(summary.online.length)} prefix={<WifiOutlined />} />
+                  <Stat title={t('online')} value={String(onlineCount)} prefix={<WifiOutlined />} />
                   <Stat title={t('clients')} value={String(summary.total)} prefix={<TeamOutlined />} />
                   <Stat title={t('disabled')} value={String(summary.disabled.length)} prefix={<StopOutlined />} />
                   <Stat title={t('depleted')} value={String(summary.expired.length)} prefix={<CloseCircleOutlined />} />
@@ -389,7 +451,7 @@ export default function ClientsPage() {
               ) : (
                 <div className="ds-stats-grid">
                   <Stat title={t('clients')} value={String(summary.total)} prefix={<TeamOutlined />} />
-                  {statWithList(t('online'), summary.online.length, <WifiOutlined />, summary.online)}
+                  {statWithList(t('online'), onlineCount, <WifiOutlined />, sessionsKnown ? summary.online : [])}
                   {statWithList(t('depleted'), summary.expired.length, <CloseCircleOutlined />, summary.expired)}
                   {statWithList(t('depletingSoon'), summary.expiring.length, <WarningOutlined />, summary.expiring)}
                   {statWithList(t('disabled'), summary.disabled.length, <StopOutlined />, summary.disabled)}
@@ -401,7 +463,7 @@ export default function ClientsPage() {
             {!isMobile && (
               <div className="clients-add">
                 <div className="vertical-tabs-container">
-                  <button type="button" className="vtab-btn is-active" onClick={onAdd}>
+                  <button type="button" className="vtab-btn is-active" disabled={!editBase} onClick={onAdd}>
                     <span className="vtab-icon"><PlusOutlined /></span>
                     {t('pages.clients.addClients')}
                   </button>
@@ -414,52 +476,51 @@ export default function ClientsPage() {
             )}
 
             <Card flush>
-              <div className={isMobile ? 'mc-tools' : 'card-toolbar'}>
-                <div className="toolbar-search">
-                  <SearchOutlined className="toolbar-search__icon" />
-                  <Input value={searchKey} onChange={(e) => setSearchKey(e.target.value)} placeholder={t('pages.clients.searchPlaceholder')} />
-                </div>
-
-                <div className="toolbar-sort">
-                  <Select
-                    value={status}
-                    onChange={(value) => setStatus(value as ClientStatus)}
-                    options={statusOptions}
-                  />
-                </div>
-
-                <div className="toolbar-sort">
-                  <Select
-                    value={presetSortValue}
-                    placeholder={t('pages.clients.sortCustom')}
-                    onChange={(value) => { const opt = SORT_OPTIONS.find((o) => o.value === value) ?? DEFAULT_SORT; setSortColumn(opt.column); setSortOrder(opt.order); }}
-                    options={SORT_OPTIONS.map((o) => ({ value: o.value, label: t(o.labelKey) }))}
-                  />
-                </div>
-
-                {isMobile && (
-                  <button type="button" className="mc-icon" aria-label={t('pages.clients.blockedDevices')} onClick={() => setBlockedOpen(true)}>
-                    <LockOutlined />
-                  </button>
-                )}
+              <div id="client-tools" className={isMobile ? 'mc-tools' : 'card-toolbar'}>
+                <AdminSearch value={searchKey} onChange={setSearchKey} label={t('pages.clients.searchPlaceholder')} />
                 {isMobile ? (
-                  <button type="button" className="mc-add" aria-label={t('pages.clients.addClients')} onClick={onAdd}>
-                    <PlusOutlined />
-                  </button>
+                  <>
+                    <button type="button" className="mc-add" aria-label={t('pages.clients.addClients')} disabled={!editBase} onClick={onAdd}>
+                      <PlusOutlined />
+                    </button>
+                    <button type="button" className="mc-filters" aria-expanded={filtersOpen}
+                      aria-controls="client-filter-options" onClick={() => setFiltersOpen(!filtersOpen)}>
+                      <FilterOutlined />
+                      <span>{t('adminSearch.filters')}</span>
+                      {filters.length > 0 && <span className="mc-count">{filters.length}</span>}
+                    </button>
+                    <button type="button" className="mc-icon" aria-label={t('pages.clients.blockedDevices')} onClick={() => setBlockedOpen(true)}>
+                      <LockOutlined />
+                    </button>
+                    <div className="mc-options" id="client-filter-options" hidden={!filtersOpen}>
+                      {filtersOpen && selectors}
+                    </div>
+                  </>
                 ) : (
-                  <div className="toolbar-pages">
-                    <Pagination {...pagination} />
-                  </div>
+                  <>
+                    {selectors}
+                    <div className="toolbar-pages">
+                      <Pagination {...pagination} />
+                    </div>
+                  </>
                 )}
               </div>
 
-              {narrowed && (
+              {isMobile && (narrowed || sorted) ? (
+                <div className="mc-results">
+                  <div aria-live="polite">
+                    <span>{t('pages.clients.showingCount', { shown: filtered, total })}</span>
+                    {!filtersOpen && filters.length > 0 && <span>{filters.join(' · ')}</span>}
+                  </div>
+                  <button type="button" onClick={resetFilters}>{t('reset')}</button>
+                </div>
+              ) : narrowed && (
                 <div className="filter-chips">
                   <span className="filter-count">{t('pages.clients.showingCount', { shown: filtered, total })}</span>
                   {group && (
                     <Tag tone="primary" className="filter-chip">
                       {`${t('pages.clients.group')}: ${group}`}
-                      <button type="button" className="filter-chip__x" aria-label={t('delete')} onClick={() => setGroup('')}>×</button>
+                      <button type="button" className="filter-chip__x" aria-label={t('reset')} onClick={() => { setGroup(''); setCurrentPage(1); }}>×</button>
                     </Tag>
                   )}
                 </div>
@@ -471,7 +532,7 @@ export default function ClientsPage() {
                     <DataTable
                       data={clients}
                       columns={columns}
-                      getRowId={(c) => String(c.id)}
+                      getRowId={(c) => c.uid || String(c.id)}
                       sorting={tableSorting}
                       onSortingChange={onTableSortingChange}
                       empty={<><TeamOutlined style={{ fontSize: 32, marginBottom: 8 }} /><div>{t('noData')}</div></>}
@@ -480,28 +541,30 @@ export default function ClientsPage() {
                 </div>
               ) : (
                 <Spin spinning={loading}>
-                  <div className="mc-list">
+                  <div className="mc-list" inert={loading} aria-busy={loading}>
                     {clients.length === 0 && (
                       <div className="card-empty"><TeamOutlined style={{ fontSize: 28, opacity: 0.5 }} /><div>{t('noData')}</div></div>
                     )}
                     {clients.map((row) => (
-                      <div key={row.id} className="mc is-tap" {...hold(() => onShowInfo(row), () => onEdit(row))}>
-                        <span className={`mc__dot is-${presence(row) === 'expired' ? 'depleted' : presence(row)}`} />
-                        <div className="mc__body">
-                          <span className="mc__name">{row.tag}</span>
-                          <span className="mc__sub">
-                            {row.group && <span className="is-group">{row.group}</span>}
-                            <span>{SizeFormatter.sizeFormat((row.traffic?.up || 0) + (row.traffic?.down || 0))}</span>
-                            <span className={`is-${expiryTone(row)}`}>{row.expiryAt ? IntlUtil.formatRelativeTime(row.expiryAt) : '∞'}</span>
+                      <div key={row.uid || row.id} className="mc">
+                        <button type="button" className="mc__open" {...hold(() => onShowInfo(row), () => onEdit(row))}>
+                          <span className={`mc__dot is-${presence(row) === 'expired' ? 'depleted' : presence(row)}`} />
+                          <span className="mc__body">
+                            <span className="mc__name">{row.tag}</span>
+                            <span className="mc__sub">
+                              {row.group && <span className="is-group">{row.group}</span>}
+                              {row.traffic !== null && <span>{SizeFormatter.sizeFormat((row.traffic?.up || 0) + (row.traffic?.down || 0))}</span>}
+                              <span className={`is-${expiryTone(row)}`}>{row.expiryAt ? IntlUtil.formatRelativeTime(row.expiryAt) : '∞'}</span>
+                            </span>
+                            {row.comment && <span className="mc__note">{row.comment}</span>}
                           </span>
-                          {row.comment && <span className="mc__note">{row.comment}</span>}
-                        </div>
-                        <span className="mc__end" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>{cellOf(columns, 'enable', row)}</span>
+                        </button>
+                        <span className="mc__end">{cellOf(columns, 'enable', row)}</span>
                       </div>
                     ))}
                   </div>
                   <div className="cards-pages">
-                    <Pagination {...pagination} />
+                    <Pagination {...pagination} compact />
                   </div>
                 </Spin>
               )}
@@ -514,15 +577,17 @@ export default function ClientsPage() {
           onOpenChange={(o) => !o && setConfirm(null)}
           title={confirm?.title ?? ''}
           okText={confirm?.okText ?? t('confirm')}
+          okDisabled={confirmStale}
           okDanger
           confirmLoading={confirmBusy}
           onOk={runConfirm}
         >
           <p className="ds-confirm__text">{confirm?.content}</p>
+          {confirmStale && <p className="ms-error" role="alert">{faultDetail('A106', t, t('editConflict'))}</p>}
         </Dialog>
 
         <LazyMount when={formOpen}>
-          <ClientFormModal open={formOpen} client={editingClient} groups={allGroups} save={onSave} onOpenChange={setFormOpen} />
+          <ClientFormModal open={formOpen} client={editingClient} createBase={createBase} currentBase={editBase} groups={allGroups} save={onSave} onOpenChange={setFormOpen} />
         </LazyMount>
         <LazyMount when={blockedOpen}>
           <BlockedDevicesModal open={blockedOpen} onOpenChange={setBlockedOpen} onChanged={refresh} />
@@ -531,7 +596,7 @@ export default function ClientsPage() {
           <ClientInfoModal
             open={infoOpen}
             client={infoClient}
-            isOnline={infoClient ? presence(infoClient) === 'online' : false}
+            isOnline={sessionsKnown ? !!infoClient && presence(infoClient) === 'online' : null}
             onChanged={refresh}
             onOpenChange={setInfoOpen}
             actions={isMobile && infoClient ? {

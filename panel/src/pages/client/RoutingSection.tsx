@@ -13,6 +13,7 @@ import { ROUTING_ROLES, type RoutingRole } from '@/schemas/client-routing';
 import { useClientRouting } from '@/hooks/useClientRouting';
 import { HttpUtil } from '@/utils';
 import { phone, worded } from '@/lib/phone';
+import { pickFile } from '@/lib/pickFile';
 const ProcessPickerDialog = lazy(() => import('./ProcessPickerDialog'));
 
 type Page = 'process' | 'domain' | 'bundle';
@@ -138,6 +139,15 @@ export default function RoutingSection({ connected, onReconnect }: RoutingSectio
     refresh();
   }, [refresh, t]);
 
+  async function chooseRules() {
+    try {
+      const file = await pickFile('qdr', fileRef.current);
+      if (file) await doImport(file);
+    } catch (error) {
+      toast.error(t('fileOpenError') + ' ' + String(error));
+    }
+  }
+
   const doReset = useCallback(async () => {
     setBusy(true);
     try {
@@ -214,7 +224,7 @@ export default function RoutingSection({ connected, onReconnect }: RoutingSectio
               trigger={<Button variant="text" icon={<EllipsisOutlined />} aria-label={t('client.routing.more')} />}
               items={[
                 { key: 'save', icon: <DownloadOutlined />, label: t('client.routing.exportRules'), onSelect: () => void doExport() },
-                { key: 'load', icon: <UploadOutlined />, label: t('client.routing.importRules'), onSelect: () => fileRef.current?.click() },
+                { key: 'load', icon: <UploadOutlined />, label: t('client.routing.importRules'), onSelect: () => void chooseRules() },
                 { type: 'divider' },
                 {
                   key: 'reset',

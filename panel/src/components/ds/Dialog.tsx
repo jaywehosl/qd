@@ -51,7 +51,7 @@ export function Dialog({
   children,
   footer,
   okText = 'OK',
-  cancelText = 'Cancel',
+  cancelText = i18next.t('cancel'),
   onOk,
   okDanger,
   okDisabled,
@@ -66,7 +66,7 @@ export function Dialog({
       : onOk
         ? (
             <>
-              <Button onClick={() => onOpenChange(false)}>{cancelText}</Button>
+              <Button disabled={confirmLoading} onClick={() => onOpenChange(false)}>{cancelText}</Button>
               <Button variant="primary" danger={okDanger} disabled={okDisabled} loading={confirmLoading} onClick={onOk}>
                 {okText}
               </Button>
@@ -81,7 +81,7 @@ export function Dialog({
   if (!open && !closing) return null;
 
   return (
-    <RDialog.Root open={open} onOpenChange={onOpenChange}>
+    <RDialog.Root open={open} onOpenChange={(value) => { if (!confirmLoading || value) onOpenChange(value); }}>
       <RDialog.Portal forceMount>
         <RDialog.Overlay className={`ds-dialog__overlay ds-dialog__viewport${closing ? ' is-closing' : ''}`}>
           <RDialog.Content
@@ -93,7 +93,7 @@ export function Dialog({
               <RDialog.Title className="ds-dialog__title">{title}</RDialog.Title>
               {!hideClose && (
                 <RDialog.Close asChild>
-                  <button className="ds-dialog__close" aria-label={i18next.t('close')}>
+                  <button type="button" className="ds-dialog__close" disabled={confirmLoading} aria-label={i18next.t('close')}>
                     <CloseOutlined />
                   </button>
                 </RDialog.Close>

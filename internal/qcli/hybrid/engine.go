@@ -233,7 +233,7 @@ func (e *Engine) pumpOutbound(ctx context.Context, rd packet.Reader, src packet.
 				continue
 			}
 			if expired := e.expired(p.Data); expired != nil {
-				reinject = append(reinject, packet.Packet{Data: expired, Dir: packet.Inbound})
+				reinject = append(reinject, packet.Packet{Data: expired, Dir: packet.Inbound, IfIndex: p.IfIndex, SubIfIndex: p.SubIfIndex})
 				continue
 			}
 			mark := e.mark(p.Data)
@@ -256,7 +256,7 @@ func (e *Engine) pumpOutbound(ctx context.Context, rd packet.Reader, src packet.
 			if len(icmp) > 0 {
 				e.cOversize.Add(1)
 				e.NAT.Inbound(icmp)
-				reinject = append(reinject, packet.Packet{Data: icmp, Dir: packet.Inbound})
+				reinject = append(reinject, packet.Packet{Data: icmp, Dir: packet.Inbound, IfIndex: p.IfIndex, SubIfIndex: p.SubIfIndex})
 			}
 		}
 		e.Stack.Flush()
@@ -531,7 +531,7 @@ func (e *Engine) cut(pkt []byte, tag uint64) bool {
 
 func refuse(reinject []packet.Packet, p *packet.Packet) []packet.Packet {
 	if refusal := ippkt.Refuse(p.Data); refusal != nil {
-		reinject = append(reinject, packet.Packet{Data: refusal, Dir: packet.Inbound, IfIndex: p.IfIndex})
+		reinject = append(reinject, packet.Packet{Data: refusal, Dir: packet.Inbound, IfIndex: p.IfIndex, SubIfIndex: p.SubIfIndex})
 	}
 	return reinject
 }

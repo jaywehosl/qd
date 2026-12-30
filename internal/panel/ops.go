@@ -4,44 +4,54 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jaywehosl/qd/internal/fault"
+	"github.com/jaywehosl/qd/internal/store"
 )
 
 const dbChunk = 1 << 20
 
 func (a *API) opsRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("/panel/api/nodes/restartAll", a.restartAll)
+	mux.HandleFunc("POST /panel/api/nodes/restartAll", a.restartAll)
 	mux.HandleFunc("/panel/api/nodes/", a.nodeScoped)
 
-	mux.HandleFunc("/panel/api/server/getDb", a.getDB)
-	mux.HandleFunc("/panel/api/server/importDB", a.importDB)
-	mux.HandleFunc("/panel/api/server/sync", a.syncNetwork)
+	mux.HandleFunc("GET /panel/api/server/getDb", a.getDB)
+	mux.HandleFunc("GET /panel/api/server/backup", a.backupStatus)
+	mux.HandleFunc("GET /panel/api/server/operations", a.operations)
+	mux.HandleFunc("POST /panel/api/server/operations/seen", a.acknowledgeEdit)
+	mux.HandleFunc("POST /panel/api/server/restore/seen", a.acknowledgeRestore)
+	mux.HandleFunc("GET /panel/api/server/restore", a.restoreStatus)
+	mux.HandleFunc("POST /panel/api/server/restore", a.restoreDecision)
+	mux.HandleFunc("POST /panel/api/server/importDB", a.importDB)
+	mux.HandleFunc("POST /panel/api/server/sync", a.syncNetwork)
 }
 
 func (a *API) restartAll(w http.ResponseWriter, r *http.Request) {
-	results, err := a.write("restart", nil)
+	results, err := a.write(r, "restart", nil)
 	if len(results) == 0 {
-		sendFail(w, err)
+		sendFailWith(w, err, results)
 		return
 	}
 	for i := range results {
 		if !results[i].OK && !results[i].Skipped && brokeOffRestarting(results[i].Error) {
 			results[i].OK = true
-			results[i].Error = ""
+			results[i].Error, results[i].Code = "", ""
 			results[i].Restarting = true
 		}
 	}
 	for _, one := range results {
 		if !one.OK && !one.Skipped {
-			sendFailWith(w, fmt.Errorf("%s did not take the restart: %s", one.Tag, one.Error), results)
+			sendFailWith(w, fault.WithSubject(fault.Errorf(fault.Restart, "%s did not take the restart: %s", one.Tag, one.Error), one.Tag), results)
 			return
 		}
+	}
+	if ok, missing := a.fleet.Settled(results, settleWait); !ok {
+		sendFailWith(w, fault.WithSubject(fault.Errorf(fault.Restart, "restart unverified on %s", missing), missing), results)
+		return
 	}
 	sendOK(w, map[string]any{"nodes": results})
 }
@@ -175,194 +185,133 @@ func sumOf(blob []byte) string {
 	return hex.EncodeToString(digest[:])
 }
 
-func (a *API) freshest() (int, error) {
-	health := a.fleet.Health()
-	best, revision := 0, -1
-	for _, h := range health {
-		if h.Online && h.Revision > revision {
-			best, revision = h.ID, h.Revision
-		}
-	}
-	if revision < 0 {
-		return 0, fmt.Errorf("no node answered")
-	}
-	return best, nil
-}
-
 func (a *API) pullDB(id int) ([]byte, error) {
 	var out []byte
+	var size int64
 	copyID := ""
 	for {
-		body, err := a.fleet.Ask(id, "db.get", map[string]any{"offset": int64(len(out)), "id": copyID})
+		body, err := a.fleet.Ask(id, "db.get", map[string]any{"offset": len(out), "id": copyID})
 		if err != nil {
 			return nil, err
 		}
-		var reply dbChunkReply
-		if err := json.Unmarshal(body, &reply); err != nil {
+		var got dbChunkReply
+		if err = json.Unmarshal(body, &got); err != nil {
 			return nil, err
 		}
-		copyID = reply.ID
-		out = append(out, reply.Chunk...)
-		if !reply.EOF && len(reply.Chunk) > 0 {
-			continue
+		if copyID == "" {
+			size, copyID = got.Size, got.ID
 		}
-
-		if int64(len(out)) != reply.Size {
-			return nil, fmt.Errorf("the copy came up short: %d of %d bytes", len(out), reply.Size)
+		end := int64(len(out) + len(got.Chunk))
+		if copyID == "" || got.ID != copyID || got.Size != size || size < 512 || size > store.MaxBackup || len(got.Chunk) == 0 || len(got.Chunk) > dbChunk || end > size || got.EOF != (end == size) {
+			return nil, fault.Errorf(fault.Checksum, "invalid backup chunk from node %d", id)
 		}
-		if reply.Sum != "" && sumOf(out) != reply.Sum {
-			return nil, fmt.Errorf("the copy did not survive the trip from node %d", id)
+		out = append(out, got.Chunk...)
+		if got.EOF {
+			if sumOf(out) != got.Sum {
+				return nil, fault.Errorf(fault.Checksum, "backup checksum mismatch on node %d", id)
+			}
+			return out, nil
 		}
-		return out, nil
 	}
 }
 
-func (a *API) pushDB(id int, blob []byte) error {
-	sum := sumOf(blob)
+func (a *API) stage(h NodeHealth, op string, blob []byte, sum string, stamp store.Stamp) error {
+	if len(blob) == 0 || len(blob) > store.MaxBackup {
+		return fault.Errorf(fault.Backup, "invalid backup size")
+	}
 	for offset := 0; offset < len(blob); offset += dbChunk {
-		end := offset + dbChunk
-		if end > len(blob) {
-			end = len(blob)
-		}
+		end := min(len(blob), offset+dbChunk)
 		last := end == len(blob)
-
-		chunk := map[string]any{
-			"offset": offset,
-			"chunk":  blob[offset:end],
-			"eof":    last,
-		}
-		if last {
-			chunk["sum"] = sum
-		}
-
-		if _, err := a.fleet.Ask(id, "db.put", chunk); err != nil {
+		data, err := a.fleet.ask(h.NodeAddress, "db.stage", map[string]any{
+			"id": op, "base": h.stamp(), "offset": offset, "chunk": blob[offset:end], "eof": last, "sum": sum,
+		})
+		if err != nil {
 			return err
+		}
+		var ack struct {
+			ID     string
+			Offset int
+			Sum    string
+			Stamp  store.Stamp
+		}
+		if err = json.Unmarshal(data, &ack); err != nil {
+			return err
+		}
+		if ack.ID != op || ack.Offset != end || last && (ack.Sum != sum || ack.Stamp != stamp) {
+			return fault.WithSubject(fault.Errorf(fault.Receipt, "invalid acknowledgement from %s", h.Tag), h.Tag)
 		}
 	}
 	return nil
 }
 
+func (a *API) apply(h NodeHealth, op, mode, sum string, target store.Stamp, device string) (store.Operation, error) {
+	requested := time.Now()
+	body, err := a.fleet.ask(h.NodeAddress, "db.apply", map[string]any{"id": op, "mode": mode, "sum": sum, "target": target, "device": device})
+	if err != nil {
+		query := map[string]string{"id": op}
+		if mode == "restore" {
+			query["uid"], query["network"] = h.UID, a.fleet.network
+		}
+		requested = time.Now()
+		body, err = a.fleet.ask(h.NodeAddress, "db.status", query)
+		if err != nil {
+			return store.Operation{}, err
+		}
+	}
+	var ack store.Operation
+	if err = json.Unmarshal(body, &ack); err != nil {
+		return ack, err
+	}
+	want := store.Pending
+	if mode == "sync" {
+		want = store.Confirmed
+	}
+	if ack.ID != op || ack.Stamp != target || ack.State != want || device != "" && ack.Device != device {
+		return ack, fault.WithSubject(fault.Errorf(fault.Receipt, "%s did not confirm the requested configuration", h.Tag), h.Tag)
+	}
+	ack.Deadline = localDeadline(ack, requested)
+	return ack, nil
+}
+
 func (a *API) getDB(w http.ResponseWriter, r *http.Request) {
-	id, err := a.freshest()
+	a.transfer.Lock()
+	defer a.transfer.Unlock()
+	w.Header().Set("Cache-Control", "no-store")
+	source := r.URL.Query().Get("source")
+	var blob []byte
+	var s *store.Snapshot
+	var err error
+	if source == "local" {
+		blob, s, err = a.cachedBackup()
+	} else {
+		health := a.fleet.Health()
+		var h *NodeHealth
+		for i, n := range health {
+			if n.Online && !n.Mismatch && n.PendingUntil == 0 && source == strconv.Itoa(n.ID) {
+				h = &health[i]
+				break
+			}
+		}
+		if h == nil {
+			w.Header().Set("X-QD-Code", string(fault.SyncSource))
+			http.Error(w, "select an available source", http.StatusConflict)
+			return
+		}
+		blob, s, err = a.verifiedBackup(*h)
+	}
 	if err != nil {
-		sendFail(w, err)
+		w.Header().Set("X-QD-Code", string(adminCode(err, fault.Backup)))
+		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	blob, err := a.pullDB(id)
-	if err != nil {
-		sendFail(w, err)
+	if s.Stamp().Digest != r.URL.Query().Get("digest") || strconv.Itoa(s.Revision) != r.URL.Query().Get("revision") {
+		w.Header().Set("X-QD-Code", string(fault.Changed))
+		http.Error(w, "configuration changed, refresh the list", http.StatusConflict)
 		return
 	}
-
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition",
-		`attachment; filename="qd-network-`+time.Now().Format("2006-01-02_15-04-05")+`.db"`)
+	w.Header().Set("X-QD-SHA256", sumOf(blob))
+	w.Header().Set("Content-Length", strconv.Itoa(len(blob)))
+	w.Header().Set("Content-Disposition", `attachment; filename="qd-network-`+time.Now().Format("2006-01-02_15-04-05")+`.db"`)
 	w.Write(blob)
-}
-
-func (a *API) importDB(w http.ResponseWriter, r *http.Request) {
-	file, _, err := r.FormFile("db")
-	if err != nil {
-		sendFail(w, err)
-		return
-	}
-	defer file.Close()
-
-	blob, err := io.ReadAll(io.LimitReader(file, 256<<20))
-	if err != nil {
-		sendFail(w, err)
-		return
-	}
-	results := a.spread(blob)
-	a.cache.forget()
-	if err := worstOf(results); err != nil {
-		sendFailWith(w, err, results)
-		return
-	}
-	sendOK(w, map[string]any{"nodes": results})
-}
-
-func worstOf(results []WriteResult) error {
-	took, asked := 0, 0
-	refused := []string{}
-	for _, r := range results {
-		if r.Skipped {
-			continue
-		}
-		asked++
-		if r.OK {
-			took++
-			continue
-		}
-		refused = append(refused, fmt.Sprintf("%s: %s", r.Tag, r.Error))
-	}
-	if took > 0 || asked == 0 {
-		return nil
-	}
-	return fmt.Errorf("%d of %d nodes refused it — %s",
-		len(refused), asked, strings.Join(refused, "; "))
-}
-
-func (a *API) syncNetwork(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		NodeID int `json:"nodeId"`
-	}
-	bindBody(r, &body)
-
-	id, err := a.freshest()
-	if err != nil {
-		sendFail(w, err)
-		return
-	}
-	if body.NodeID == id {
-		sendFail(w, fmt.Errorf("that node is the freshest one, there is nothing newer to give it"))
-		return
-	}
-
-	blob, err := a.pullDB(id)
-	if err != nil {
-		sendFail(w, err)
-		return
-	}
-
-	results := []WriteResult{}
-	targets := a.fleet.Live()
-	if body.NodeID != 0 {
-		targets = a.fleet.Nodes()
-	}
-	for _, n := range targets {
-		if n.ID == id {
-			continue
-		}
-		if body.NodeID != 0 && n.ID != body.NodeID {
-			continue
-		}
-		results = append(results, a.push(n, blob))
-	}
-	a.cache.forget()
-	if err := worstOf(results); err != nil {
-		sendFailWith(w, err, results)
-		return
-	}
-	a.seedEntrypoints()
-	sendOK(w, map[string]any{"source": id, "nodes": results})
-}
-
-func (a *API) spread(blob []byte) []WriteResult {
-	nodes := a.fleet.Live()
-	results := make([]WriteResult, 0, len(nodes))
-	for _, n := range nodes {
-		results = append(results, a.push(n, blob))
-	}
-	sort.Slice(results, func(i, j int) bool { return results[i].NodeID < results[j].NodeID })
-	return results
-}
-
-func (a *API) push(n NodeAddress, blob []byte) WriteResult {
-	result := WriteResult{NodeID: n.ID, Tag: n.Tag, OK: true}
-	if err := a.pushDB(n.ID, blob); err != nil {
-		result.OK = false
-		result.Error = err.Error()
-	}
-	return result
 }

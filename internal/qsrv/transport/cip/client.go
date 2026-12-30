@@ -16,6 +16,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"github.com/yosida95/uritemplate/v3"
 
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/qsrv"
 	"github.com/jaywehosl/qd/internal/qsrv/uplink/quicconn"
 	"github.com/jaywehosl/qd/internal/update"
@@ -221,7 +222,7 @@ func greet(ctx context.Context, rt roundTripper, method, token, device, route, u
 	defer rsp.Body.Close()
 
 	if rsp.StatusCode != http.StatusNoContent {
-		return nil, fmt.Errorf("the node refused this subscription")
+		return nil, fault.Errorf(fault.Refused, "the node did not accept the session (HTTP %d)", rsp.StatusCode)
 	}
 	return rsp.Header, nil
 }

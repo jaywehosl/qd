@@ -1,5 +1,6 @@
+import { useEditBase } from '@/hooks/useEditBase';
 import { useEffect, useMemo, useState } from 'react';
-import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { useCompactAdmin } from '@/hooks/useMediaQuery';
 import { useTranslation } from 'react-i18next';
 import { CopyOutlined } from '@ant-design/icons';
 
@@ -10,12 +11,16 @@ import { useFormSeed } from '@/hooks/useFormSeed';
 import type { NodeRecord } from '@/api/queries/useNodesQuery';
 import type { Msg } from '@/utils';
 import { NodeEditSchema, NodeFormSchema, type NodeFormValues } from '@/schemas/node';
-const deployScript = (ref: string) => `https://raw.githubusercontent.com/jaywehosl/qd/${ref}/install-node.sh`;
+import SSHHostCheck, { type TrustedSSH } from './SSHHostCheck';
+import SSHInstallDialog, { type Deployment } from './SSHInstallDialog';
+import { installCommand } from './installCommand';
 
 type Mode = 'add' | 'edit';
 
 interface NodeFormModalProps {
   open: boolean;
+  readOnly: boolean;
+  reason?: string;
   mode: Mode;
   node: NodeRecord | null;
   taken?: string[];
@@ -68,6 +73,8 @@ function firstFreeSlot(used: number[]): number {
 
 export default function NodeFormModal({
   open,
+  readOnly,
+  reason,
   mode,
   node,
   taken = [],
@@ -78,10 +85,12 @@ export default function NodeFormModal({
 }: NodeFormModalProps) {
   const { t } = useTranslation();
   const message = getMessage();
+  const editBase = useEditBase(open);
   const isEdit = mode === 'edit';
 
   const [values, setValues] = useState<NodeFormValues>(defaultValues);
   const [submitting, setSubmitting] = useState(false);
+  const [deployment, setDeployment] = useState<Deployment | null>(null);
   const [script, setScript] = useState('');
   const [pools, setPools] = useState<NamePools>({ ingress: [], egress: [] });
   const [identity, setIdentity] = useState({ adminUuid: '', adminTag: '', version: '' });
@@ -92,6 +101,7 @@ export default function NodeFormModal({
   }
 
   useFormSeed(open, `${mode}:${node?.id ?? 0}`, () => {
+    setDeployment(null);
     const base = defaultValues();
     setValues(isEdit && node
       ? { ...base, ...(node as unknown as Partial<NodeFormValues>), id: node.id }
@@ -142,14 +152,14 @@ export default function NodeFormModal({
     if (!open) return;
     const pool = values.role === 'egress' ? pools.egress : pools.ingress;
     if (pool.length === 0) return;
-    if (values.tag && pool.includes(values.tag)) return;
+    if (values.tag && (isEdit || pool.includes(values.tag))) return;
 
     const held = new Set(taken.filter((name) => name !== node?.tag));
     const free = pool.filter((name) => !held.has(name));
     if (free.length > 0) set('tag', free[Math.floor(Math.random() * free.length)]);
-  }, [open, values.role, pools]);
+  }, [open, isEdit, values.role, values.tag, pools, taken, node?.tag]);
 
-  const { isMobile } = useMediaQuery();
+  const isMobile = useCompactAdmin();
 
   const title = useMemo(
     () => (isEdit && isMobile ? (
@@ -172,21 +182,25 @@ export default function NodeFormModal({
 
   function buildPayload(v: NodeFormValues): Partial<NodeRecord> {
     const common = {
+      uid: node?.uid,
+      editBase: node?.editBase ?? editBase(),
       id: v.id || 0,
       tag: v.tag.trim(),
       role: v.role,
       port: v.port,
       dnsPrimary: v.dnsPrimary.trim(),
       dnsSecondary: v.dnsSecondary.trim(),
-      authority: v.address.trim(),
-      certPath: v.certPath.trim(),
-      keyPath: v.keyPath.trim(),
     };
-    if (isEdit) return { ...common, address: v.address.trim() };
+    if (isEdit) return {
+      ...common,
+      address: v.address.trim(),
+      ...(node?.address === v.address.trim() ? {} : { authority: v.address.trim() }),
+    };
     return {
       ...common,
       uuid: v.uuid,
       address: v.address.trim(),
+      authority: v.address.trim(),
       enable: v.enable,
       natSlot: v.natSlot,
     };
@@ -213,24 +227,7 @@ export default function NodeFormModal({
       return;
     }
 
-    const domain = v.address.trim().replace(/:\d+$/, '');
-    const release = identity.version.startsWith('v') ? identity.version : '';
-    const secrets = [
-      `QD_NETWORK_KEY=${v.networkKey}`,
-      `QD_NODE_UUID=${v.uuid}`,
-      `QD_ADMIN_UUID=${identity.adminUuid}`,
-    ].join(' ');
-    const args = [
-      `--tag ${v.tag.trim()}`,
-      `--role ${v.role}`,
-      `--domain ${domain}`,
-      `--port ${v.port}`,
-      `--node-id ${v.id}`,
-      `--nat-slot ${v.natSlot}`,
-      `--admin ${identity.adminTag}`,
-      ...(release ? [`--version ${release}`] : []),
-    ].join(' ');
-    setScript(` ${secrets} bash <(curl -fsSL ${deployScript(release || 'main')}) ${args}`);
+    setScript(installCommand(v, identity));
   }
 
   async function copyScript() {
@@ -239,16 +236,47 @@ export default function NodeFormModal({
     if (ok) message.success(t('copied'));
   }
 
-  async function submit() {
+  async function submit(ssh?: TrustedSSH) {
+    if (submitting || readOnly) return;
     const v = validate();
     if (!v) return;
     setSubmitting(true);
     try {
       const msg = await save(buildPayload(v));
-      if (msg?.success) onOpenChange(false);
+      if (!msg?.success) return;
+      if (ssh) {
+        const ref = (msg.obj as { created?: Deployment['ref'] } | null)?.created;
+        if (ref?.uid && ref.editBase && ref.id > 0) {
+          setDeployment({ ref, ssh, tag: v.tag, domain: v.address, port: v.port });
+          return;
+        }
+        message.error(t('pages.nodes.ssh.reopen'));
+      }
+      onOpenChange(false);
     } finally {
       setSubmitting(false);
     }
+  }
+
+  function fromSaved(ssh?: TrustedSSH) {
+    if (readOnly) return;
+    if (!node?.uid || !node.editBase || !node.address || !node.port) {
+      message.error(t('pages.nodes.ssh.reopen'));
+      return;
+    }
+    if (ssh && (node.address !== values.address.trim() || node.port !== values.port || node.tag !== values.tag || node.role !== values.role ||
+      (node.dnsPrimary ?? '') !== values.dnsPrimary || (node.dnsSecondary ?? '') !== values.dnsSecondary)) {
+      message.error(t('pages.nodes.ssh.saveFirst'));
+      return;
+    }
+    setDeployment({
+      ref: { id: node.id, uid: node.uid, editBase: node.editBase },
+      ssh, tag: node.tag || node.address, domain: node.address, port: node.port,
+    });
+  }
+
+  if (deployment && open) {
+    return <SSHInstallDialog target={deployment} blocked={reason} onClose={() => onOpenChange(false)} />;
   }
 
   return (
@@ -260,15 +288,17 @@ export default function NodeFormModal({
       autoHeight
       okText={t('save')}
       confirmLoading={submitting}
-      onOk={submit}
+      okDisabled={readOnly}
+      onOk={() => submit()}
       footer={isMobile ? (
         <div className="ms-actions">
-          <Button onClick={() => onOpenChange(false)}>{t('cancel')}</Button>
-          <Button variant="primary" loading={submitting} onClick={submit}>{t('save')}</Button>
+          <Button disabled={submitting} onClick={() => onOpenChange(false)}>{t('cancel')}</Button>
+          <Button variant="primary" disabled={readOnly} loading={submitting} onClick={() => submit()}>{t('save')}</Button>
         </div>
       ) : undefined}
     >
       <div className="node-form">
+        {readOnly && <p role="status" className="ds-muted">{reason || t('pages.nodes.readOnly')}</p>}
         <div className="node-form-grid cols-2">
           <Field label={t('pages.nodes.tag')}>
             <Select
@@ -289,7 +319,7 @@ export default function NodeFormModal({
           </Field>
         </div>
 
-        <div className="node-form-grid cols-2">
+        <div className="node-form-grid cols-2 cols-dns">
           <Field label={t('pages.nodes.dnsPrimary', { defaultValue: 'DNS upstream, first' })}>
             <Input
               value={values.dnsPrimary}
@@ -324,9 +354,16 @@ export default function NodeFormModal({
           </Field>
         </div>
 
-        {!isEdit && (
-          <>
-            <div className="deploy-row">
+        <div className="deploy-row">
+          {open && !readOnly && (!isEdit || !node?.online) && (
+            <SSHHostCheck domain={values.address.trim()} busy={submitting}
+              action={t(isEdit ? 'pages.nodes.ssh.proceed' : 'pages.nodes.ssh.create')}
+              onReady={isEdit ? fromSaved : submit} />
+          )}
+          {isEdit ? (
+            <Button disabled={readOnly} onClick={() => fromSaved()}>{t('pages.nodes.ssh.status')}</Button>
+          ) : (
+            <>
               <Button variant="primary" onClick={onGenerate}>{t('pages.nodes.generateDeploy')}</Button>
               {script && (
                 <>
@@ -340,9 +377,9 @@ export default function NodeFormModal({
                   </div>
                 </>
               )}
-            </div>
-          </>
-        )}
+            </>
+          )}
+        </div>
       </div>
     </Dialog>
   );

@@ -1,18 +1,11 @@
 import { createContext, useContext } from 'react';
-import type { AllSetting } from '@/models/setting';
+import type { useAllSettings } from '@/api/queries/useAllSettings';
 
-export interface SettingsControllerValue {
-  allSetting: AllSetting;
-  originalSetting: AllSetting;
-  updateSetting: (patch: Partial<AllSetting>) => void;
-  commitSetting: (patch: Partial<AllSetting>) => Promise<{ success?: boolean; msg?: string } | undefined>;
-  fetched: boolean;
-  spinning: boolean;
-  setSpinning: (v: boolean) => void;
-  saveDisabled: boolean;
+export type SettingsControllerValue = ReturnType<typeof useAllSettings> & {
   dirty: boolean;
+  invalid: string;
   requestSave: () => void;
-}
+};
 
 export const SettingsControllerContext = createContext<SettingsControllerValue | null>(null);
 

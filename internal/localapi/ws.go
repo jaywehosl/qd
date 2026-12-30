@@ -16,17 +16,21 @@ type Feed func() []Push
 
 func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
-	allowed := s.origins
 	feed := s.feed
 	s.mu.RUnlock()
 
-	if !s.holds(r.URL.Query().Get("t")) {
+	token := r.URL.Query().Get("t")
+	if !s.holds(token) {
 		http.Error(w, "", http.StatusUnauthorized)
+		return
+	}
+	if !s.isAdmin() {
+		http.Error(w, "", http.StatusForbidden)
 		return
 	}
 
 	upgrader := websocket.Upgrader{
-		CheckOrigin: func(r *http.Request) bool { return allowed[r.Header.Get("Origin")] },
+		CheckOrigin: func(r *http.Request) bool { return s.allowed(r.Header.Get("Origin")) },
 	}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -47,9 +51,21 @@ func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 
-	for {
+	active := func() bool {
+		if s.holds(token) && s.isAdmin() {
+			return true
+		}
+		msg := websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "admin session ended")
+		conn.WriteControl(websocket.CloseMessage, msg, time.Now().Add(time.Second))
+		return false
+	}
+	for active() {
 		if feed != nil {
-			for _, push := range feed() {
+			batch := feed()
+			if !active() {
+				return
+			}
+			for _, push := range batch {
 				conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 				if err := conn.WriteJSON(push); err != nil {
 					return

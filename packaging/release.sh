@@ -41,7 +41,29 @@ GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=$V" -
 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H windowsgui -s -w $STAMP" -o "$OUT/qd-client-windows-amd64.exe" ./cmd/qd-tun
 GOOS=windows GOARCH=amd64 go build -trimpath -tags core -ldflags "-s -w $STAMP" -o "$OUT/qd-core-windows-amd64.exe" ./cmd/qd-tun
 
-gomobile bind -target=android/arm64 -androidapi 26 -ldflags "$STAMP" -o android/app/libs/qdmobile.aar ./mobile
+(
+    case "$OSTYPE" in
+        msys*|cygwin*)
+            mapped=""
+            for drive in Q R S T U V W X Y Z; do
+                if subst.exe "$drive:" "$(cygpath -aw "$ROOT")" >/dev/null 2>&1; then
+                    trap 'cd "$ROOT"; MSYS2_ARG_CONV_EXCL="*" subst.exe "$drive:" /D' EXIT
+                    mapped="$(cygpath -u "$drive:/")"
+                    break
+                fi
+            done
+            [ -n "$mapped" ] || die "no temporary drive available for gomobile"
+            cd "$mapped"
+            ;;
+        *)
+            base="$(mktemp -d /tmp/qd.XXXXXXXX)"
+            trap 'cd "$ROOT"; unlink "$base/src"; rmdir "$base"' EXIT
+            ln -s "$ROOT" "$base/src"
+            cd "$base/src"
+            ;;
+    esac
+    gomobile bind -target=android/arm64 -androidapi 26 -trimpath -ldflags "-s -w $STAMP" -o android/app/libs/qdmobile.aar ./mobile
+)
 (cd android && "$GRADLE" clean assembleRelease -q; "$GRADLE" --stop -q)
 cp android/app/build/outputs/apk/release/app-release.apk "$OUT/qd-android-arm64.apk"
 
@@ -55,6 +77,13 @@ for f in qd-node-linux-amd64 qd-client-windows-amd64.exe qd-core-windows-amd64.e
     grep -qa "$V" "$OUT/$f" || die "$f does not carry $V"
 done
 [ "$(unzip -p "$OUT/qd-android-arm64.apk" lib/arm64-v8a/libgojni.so | grep -ca "$V")" -gt 0 ] || die "the apk does not carry $V"
+source_path="$ROOT"
+if command -v cygpath >/dev/null; then
+    source_path="$(cygpath -aw "$ROOT")"
+fi
+if unzip -p "$OUT/qd-android-arm64.apk" lib/arm64-v8a/libgojni.so | grep -aF -e "$source_path" -e "$ROOT" -e '.debug_info' >/dev/null; then
+    die "the apk contains local paths or debug data"
+fi
 [ "$("$APKSIGNER" verify --print-certs "$OUT/qd-android-arm64.apk" | grep -c "CN=qd")" -gt 0 ] || die "the apk is not signed as CN=qd"
 
 chunk="$(ls web/dist/assets | grep -m1 -oE 'NodesSection-[A-Za-z0-9_-]+\.js')"

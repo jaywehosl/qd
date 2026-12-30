@@ -1,6 +1,11 @@
 package netstate
 
-import "errors"
+import (
+	"errors"
+	"net"
+	"strconv"
+	"strings"
+)
 
 type Role string
 
@@ -16,6 +21,7 @@ var (
 )
 
 type Node struct {
+	UID     string `json:"uid,omitempty"`
 	ID      int    `json:"id"`
 	Tag     string `json:"tag"`
 	Address string `json:"address"`
@@ -36,7 +42,26 @@ type Node struct {
 
 const NATSlots = 32
 
+func (n Node) TLSAuthority() string {
+	host := n.Authority
+	if host == "" {
+		host = n.Address
+	}
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	return net.JoinHostPort(strings.ToLower(host), strconv.Itoa(n.Port))
+}
+
+func (n Node) Shared() Node {
+	n.Address = strings.ToLower(n.Address)
+	n.Authority = n.TLSAuthority()
+	n.CertPath, n.KeyPath = "", ""
+	return n
+}
+
 type Entrypoint struct {
+	UID    string `json:"uid,omitempty"`
 	ID     int    `json:"id"`
 	NodeID int    `json:"nodeId"`
 	Port   int    `json:"port"`
@@ -45,6 +70,7 @@ type Entrypoint struct {
 }
 
 type Group struct {
+	UID           string `json:"uid,omitempty"`
 	ID            int    `json:"id"`
 	Tag           string `json:"tag"`
 	AllowExit     bool   `json:"allowExit"`
@@ -55,6 +81,7 @@ type Group struct {
 }
 
 type Client struct {
+	UID         string `json:"uid,omitempty"`
 	ID          int    `json:"id"`
 	Tag         string `json:"tag"`
 	UUID        string `json:"uuid"`
@@ -73,6 +100,14 @@ type State struct {
 	Entrypoints []Entrypoint
 	Groups      []Group
 	Clients     []Client
+}
+
+func Maintenance(op string) bool {
+	switch op {
+	case "restart", "sessions.reset", "exits.forget", "addresses.forget", "dns.flush", "dns.lists.refresh":
+		return true
+	}
+	return false
 }
 
 const (

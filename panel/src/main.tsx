@@ -24,6 +24,7 @@ import { readyI18n } from '@/i18n/react';
 import { ThemeProvider } from '@/hooks/useTheme';
 import { QueryProvider } from '@/api/QueryProvider';
 import { ToastViewport } from '@/components/ds';
+import PartialWrite from '@/components/PartialWrite';
 import { router } from '@/routes';
 import { bootstrapTheme } from '@/theme/themeStorage';
 import { mountScroller } from '@/skin/scroller';
@@ -46,6 +47,7 @@ readyI18n().then(() => {
         <QueryProvider>
           <RouterProvider router={router} />
           <ToastViewport />
+          <PartialWrite />
         </QueryProvider>
       </ThemeProvider>,
     );

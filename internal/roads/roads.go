@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/pace"
 	"github.com/jaywehosl/qd/internal/qsrv/uplink/quicconn"
 )
@@ -152,7 +152,7 @@ func Climb[T any](ctx context.Context, endpoint string, tries []Try[T], drop fun
 
 	tick := time.NewTimer(time.Hour)
 	defer tick.Stop()
-	var refused []string
+	var refused []error
 	for left := len(tries); left > 0; {
 		if next := launch(); next >= 0 {
 			tick.Reset(next)
@@ -174,7 +174,7 @@ func Climb[T any](ctx context.Context, endpoint string, tries []Try[T], drop fun
 			over[got.n] = true
 			left--
 			if got.err != nil {
-				refused = append(refused, got.err.Error())
+				refused = append(refused, got.err)
 				continue
 			}
 
@@ -221,7 +221,7 @@ func Climb[T any](ctx context.Context, endpoint string, tries []Try[T], drop fun
 	}
 	detach()
 	cancelAll()
-	return none, QUIC, errors.New(strings.Join(refused, " / "))
+	return none, QUIC, fault.Attempts(refused, " / ")
 }
 
 func ReachTCP(ctx context.Context, dialer *net.Dialer, endpoint string) (net.Conn, error) {

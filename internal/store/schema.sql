@@ -51,6 +51,49 @@ CREATE TABLE IF NOT EXISTS clients (
 
 CREATE INDEX IF NOT EXISTS idx_clients_group ON clients(group_id);
 
+CREATE TABLE IF NOT EXISTS operations (
+    id          TEXT PRIMARY KEY NOT NULL,
+    actor       TEXT NOT NULL,
+    actor_tag   TEXT NOT NULL DEFAULT '',
+    device      TEXT NOT NULL DEFAULT '',
+    kind        TEXT NOT NULL DEFAULT 'sync',
+    finished_at INTEGER NOT NULL DEFAULT 0,
+    reason      TEXT NOT NULL DEFAULT '',
+    restarting  INTEGER NOT NULL DEFAULT 0,
+    details     TEXT NOT NULL DEFAULT '',
+    state       TEXT NOT NULL,
+    revision    INTEGER NOT NULL,
+    digest      TEXT NOT NULL,
+    deadline    INTEGER NOT NULL,
+    previous    BLOB,
+    created_at  INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pending ON operations(state) WHERE state = 'pending';
+
+CREATE TABLE IF NOT EXISTS removed_nodes (
+    uid TEXT PRIMARY KEY NOT NULL,
+    node_id INTEGER NOT NULL,
+    revision INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS edits (
+    revision INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    actor TEXT NOT NULL,
+    device TEXT NOT NULL,
+    action TEXT NOT NULL,
+    details TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS changes (
+    revision INTEGER PRIMARY KEY,
+    digest TEXT NOT NULL,
+    parent INTEGER NOT NULL,
+    parent_digest TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS revisions (
     number        INTEGER PRIMARY KEY,
     created_at    INTEGER NOT NULL
@@ -73,10 +116,10 @@ CREATE TABLE IF NOT EXISTS network (
     pool              TEXT    NOT NULL DEFAULT '10.7.0.0/16',
     brutal_mbit       INTEGER NOT NULL DEFAULT 0,
     max_streams       INTEGER NOT NULL DEFAULT 65536,
-    stream_window     INTEGER NOT NULL DEFAULT 2048,
-    max_stream_window INTEGER NOT NULL DEFAULT 6144,
-    conn_window       INTEGER NOT NULL DEFAULT 3072,
-    max_conn_window   INTEGER NOT NULL DEFAULT 15360,
+    stream_window     INTEGER NOT NULL DEFAULT 512,
+    max_stream_window INTEGER NOT NULL DEFAULT 16384,
+    conn_window       INTEGER NOT NULL DEFAULT 98304,
+    max_conn_window   INTEGER NOT NULL DEFAULT 98304,
     idle_seconds      INTEGER NOT NULL DEFAULT 90,
     keepalive_seconds INTEGER NOT NULL DEFAULT 15,
     socket_buffer     INTEGER NOT NULL DEFAULT 2048

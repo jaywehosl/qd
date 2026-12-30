@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
-import { Outlet, useLocation } from 'react-router-dom';
+import { Navigate, Outlet, useLocation } from 'react-router-dom';
 import AppSidebar from '@/layouts/AppSidebar';
+import PanelNotice from '@/components/PanelNotice';
 import { MetricsPanelProvider } from '@/layouts/MetricsPanelContext';
 import { SettingsControllerProvider } from '@/layouts/SettingsController';
 import { HeaderActionsProvider } from '@/layouts/header-actions-context';
@@ -13,12 +14,14 @@ import MaintenanceWatcher from '@/pages/index/MaintenanceWatcher';
 import { useWebSocketBridge } from '@/api/websocketBridge';
 import { usePageTitle } from '@/hooks/usePageTitle';
 import { useTheme } from '@/hooks/useTheme';
+import { useCompactAdmin } from '@/hooks/useMediaQuery';
 import { warmModules } from '@/lib/warmup';
 
 export default function PanelLayout() {
-  useWebSocketBridge();
+  const revoked = useWebSocketBridge();
   usePageTitle();
   const { isDark, isUltra } = useTheme();
+  const compact = useCompactAdmin();
   const { pathname } = useLocation();
 
   useEffect(() => {
@@ -36,7 +39,8 @@ export default function PanelLayout() {
     return () => cancelAnimationFrame(raf);
   }, [pathname]);
   
-  const pageClass = `panel-app-wrapper ${isDark ? 'is-dark' : ''} ${isUltra ? 'is-ultra' : ''}`.trim();
+  if (revoked) return <Navigate to="/client" replace />;
+  const pageClass = ['panel-app-wrapper', compact && 'is-compact', isDark && 'is-dark', isUltra && 'is-ultra'].filter(Boolean).join(' ');
 
   return (
     <div className={pageClass}>
@@ -54,6 +58,7 @@ export default function PanelLayout() {
                 <ClientOfflineWatcher />
                 <MaintenanceWatcher />
                 <div className="panel-main-content">
+                  <PanelNotice />
                   <Outlet />
                 </div>
               

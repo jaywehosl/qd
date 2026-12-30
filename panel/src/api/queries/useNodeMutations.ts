@@ -25,20 +25,20 @@ export function useNodeMutations() {
   });
 
   const removeMut = useMutation({
-    mutationFn: (id: number) =>
-      HttpUtil.post(`/panel/api/nodes/del/${id}`),
-    onSuccess: (msg) => { if (msg?.success) invalidate(); },
+    mutationFn: ({ id, uid, editBase }: NodeRecord) =>
+      HttpUtil.post(`/panel/api/nodes/del/${id}`, { uid, editBase }),
+    onSuccess: (msg) => { if (msg?.success || msg?.code === 'A112') invalidate(); },
   });
 
   const setEnableMut = useMutation({
-    mutationFn: ({ id, enable }: { id: number; enable: boolean }) =>
-      HttpUtil.post(`/panel/api/nodes/setEnable/${id}`, { enable }),
+    mutationFn: ({ node: { id, uid, editBase }, enable }: { node: NodeRecord; enable: boolean }) =>
+      HttpUtil.post(`/panel/api/nodes/setEnable/${id}`, { enable, uid, editBase }),
     onSuccess: (msg) => { if (msg?.success) invalidate(); },
   });
 
   const probeMut = useMutation({
-    mutationFn: async (id: number): Promise<Msg<ProbeResult>> => {
-      const raw = await HttpUtil.post(`/panel/api/nodes/probe/${id}`);
+    mutationFn: async ({ id, uid }: NodeRecord): Promise<Msg<ProbeResult>> => {
+      const raw = await HttpUtil.post(`/panel/api/nodes/probe/${id}`, { uid });
       return parseMsg(raw, ProbeResultSchema, 'nodes/probe');
     },
     onSuccess: (msg) => { if (msg?.success) invalidate(); },
@@ -47,8 +47,8 @@ export function useNodeMutations() {
   return {
     create: (payload: Partial<NodeRecord>) => createMut.mutateAsync(payload),
     update: (id: number, payload: Partial<NodeRecord>) => updateMut.mutateAsync({ id, payload }),
-    remove: (id: number) => removeMut.mutateAsync(id),
-    setEnable: (id: number, enable: boolean) => setEnableMut.mutateAsync({ id, enable }),
-    probe: (id: number) => probeMut.mutateAsync(id),
+    remove: (node: NodeRecord) => removeMut.mutateAsync(node),
+    setEnable: (node: NodeRecord, enable: boolean) => setEnableMut.mutateAsync({ node, enable }),
+    probe: (node: NodeRecord) => probeMut.mutateAsync(node),
   };
 }

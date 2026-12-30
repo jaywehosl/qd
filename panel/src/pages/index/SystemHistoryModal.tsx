@@ -18,7 +18,7 @@ import {
 
 import { FileManager, HttpUtil, SizeFormatter } from '@/utils';
 import { Sparkline } from '@/components/viz';
-import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { useCompactAdmin } from '@/hooks/useMediaQuery';
 import { useNodesQuery } from '@/api/queries/useNodesQuery';
 import NodeSelect from './NodeSelect';
 import LogView from './LogView';
@@ -110,7 +110,7 @@ function formatFullTimestamp(unixSec: number): string {
 
 function SystemHistoryPanel({ tint, live }: SystemHistoryModalProps) {
   const { t } = useTranslation();
-  const { isMobile } = useMediaQuery();
+  const isMobile = useCompactAdmin();
   const { nodes } = useNodesQuery();
   const [nodeId, setNodeId] = useState<number | null>(null);
   const [mode, setMode] = useState<'charts' | 'logs'>('charts');
@@ -337,7 +337,7 @@ function SystemHistoryPanel({ tint, live }: SystemHistoryModalProps) {
               <Button size="sm" icon={<DownloadOutlined />} disabled={nodeId === null} onClick={downloadRaw}>
                 {t('pages.index.downloadRawHistory')}
               </Button>
-              <Button size="sm" variant="text" onClick={manualRefresh}>
+              <Button size="sm" variant="text" aria-label={t('refresh')} onClick={manualRefresh}>
                 <SyncOutlined spin={refreshing} />
               </Button>
             </>
@@ -360,7 +360,7 @@ function SystemHistoryPanel({ tint, live }: SystemHistoryModalProps) {
               <Button size="sm" icon={<DownloadOutlined />} disabled={nodeId === null} onClick={downloadLog}>
                 {t('pages.index.downloadFullLog')}
               </Button>
-              <Button size="sm" variant="text" onClick={fetchLogs}>
+              <Button size="sm" variant="text" aria-label={t('refresh')} onClick={fetchLogs}>
                 <SyncOutlined />
               </Button>
             </>

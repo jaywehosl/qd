@@ -30,18 +30,20 @@ func releasesFor(ctx context.Context, want string) (string, error) {
 		return "", err
 	}
 	tags := make([]string, 0, len(list))
-	found := false
+	seen := make(map[string]bool, len(list))
 	for _, r := range list {
-		tags = append(tags, r.Tag)
-		if r.Tag != want {
+		if !r.Signed {
+			if r.Tag == want {
+				return "", fmt.Errorf("%s is not signed with the update key, clients would refuse it", want)
+			}
 			continue
 		}
-		if !r.Signed {
-			return "", fmt.Errorf("%s is not signed with the update key, clients would refuse it", want)
+		if !seen[r.Tag] {
+			tags = append(tags, r.Tag)
+			seen[r.Tag] = true
 		}
-		found = true
 	}
-	if !found {
+	if !seen[want] {
 		return "", fmt.Errorf("no release %s on GitHub", want)
 	}
 	return strings.Join(tags, "\n"), nil

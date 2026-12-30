@@ -10,9 +10,12 @@ import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.net.ConnectivityManager;
 import android.net.IpPrefix;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.RouteInfo;
 import android.net.VpnService;
 import android.os.Handler;
 import android.os.Looper;
@@ -24,6 +27,12 @@ import android.util.Log;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -42,9 +51,10 @@ public class TunnelService extends VpnService {
 
     private static volatile TunnelService live;
 
+    private long resumeRequest;
     private ParcelFileDescriptor held;
-    private final java.util.concurrent.ExecutorService turns =
-            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final ExecutorService turns = Executors.newSingleThreadExecutor();
+    private final ExecutorService networkEvents = Executors.newSingleThreadExecutor();
     private volatile Thread watch;
     private ConnectivityManager.NetworkCallback watcher;
     private volatile Network carrier;
@@ -54,6 +64,7 @@ public class TunnelService extends VpnService {
     }
 
     void stopTunnel() {
+        Boot.cancel(this);
         bringDown();
     }
 
@@ -71,34 +82,90 @@ public class TunnelService extends VpnService {
         }
 
         watcher = new ConnectivityManager.NetworkCallback() {
+            private String kind;
+            private String sent;
+            private LinkState link;
+            private LinkState reported;
+            private boolean validated;
+            private boolean suspended;
+
             @Override
             public void onAvailable(Network network) {
-                Network was = carrier;
+                if (watcher != this || network.equals(carrier)) {
+                    return;
+                }
                 carrier = network;
+                kind = sent = null;
+                link = reported = null;
                 setUnderlyingNetworks(new Network[]{network});
-                Core.say(TunnelService.this, "java: onAvailable " + network
-                        + " " + describe(network) + " (was " + was + ")");
-                tell(network);
+            }
+
+            @Override
+            public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                if (watcher != this || !network.equals(carrier)) {
+                    return;
+                }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    kind = "wifi";
+                } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    kind = "cell";
+                } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                    kind = "eth";
+                } else {
+                    kind = "other";
+                }
+                boolean ready = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                boolean paused = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED);
+                boolean recovered = (ready && !validated) || (suspended && !paused);
+                validated = ready;
+                suspended = paused;
+                report(network, recovered);
+            }
+
+            @Override
+            public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+                if (watcher != this || !network.equals(carrier)) {
+                    return;
+                }
+                link = LinkState.from(properties);
+                report(network, false);
+            }
+
+            private void report(Network network, boolean recovered) {
+                if (kind == null || link == null) {
+                    return;
+                }
+                String tag = kind + ":" + network;
+                boolean update = tag.equals(sent);
+                if (update && !recovered && link.equals(reported)) {
+                    return;
+                }
+                sent = tag;
+                reported = link;
+                Core.say(TunnelService.this, "java: " + tag + " " + link.summary()
+                        + " validated=" + validated + " suspended=" + suspended);
+                deliver(client -> {
+                    if (update) {
+                        client.networkUpdated(tag);
+                    } else {
+                        client.networkChanged(tag);
+                    }
+                });
             }
 
             @Override
             public void onLost(Network network) {
-                Core.say(TunnelService.this, "java: onLost " + network + " carrier=" + carrier);
+                if (watcher != this) {
+                    return;
+                }
                 if (network.equals(carrier)) {
                     carrier = null;
+                    kind = sent = null;
+                    link = reported = null;
                     setUnderlyingNetworks(null);
                 }
-                final String gone = String.valueOf(network);
-                new Thread(new Runnable() {
-                    @Override
-                    public void run() {
-                        try {
-                            Core.client(TunnelService.this).networkLost(gone);
-                        } catch (Exception e) {
-                            Log.e(TAG, "networkLost", e);
-                        }
-                    }
-                }).start();
+                String gone = String.valueOf(network);
+                deliver(client -> client.networkLost(gone));
             }
         };
 
@@ -116,40 +183,69 @@ public class TunnelService extends VpnService {
         }
     }
 
-    private void tell(Network network) {
-        ConnectivityManager net = getSystemService(ConnectivityManager.class);
-        NetworkCapabilities caps = net == null ? null : net.getNetworkCapabilities(network);
-
-        String kind = "other";
-        if (caps != null) {
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                kind = "wifi";
-            } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                kind = "cell";
-            } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
-                kind = "eth";
+    private void deliver(Consumer<Client> change) {
+        networkEvents.execute(() -> {
+            try {
+                Client client = Core.client(this);
+                if (live == this && !networkEvents.isShutdown()) {
+                    change.accept(client);
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "network event", e);
             }
+        });
+    }
+
+    private record LinkState(String name, int mtu, IpPrefix nat64, Set<String> addresses,
+                             Set<RouteInfo> routes, List<InetAddress> dns, String domains,
+                             boolean privateDns, String privateServer) {
+
+        static LinkState from(LinkProperties link) {
+            Set<String> addresses = new HashSet<>();
+            for (LinkAddress addr : link.getLinkAddresses()) {
+                addresses.add(addr.getAddress().getHostAddress() + "/" + addr.getPrefixLength()
+                        + "/" + addr.getFlags());
+            }
+            return new LinkState(link.getInterfaceName(), link.getMtu(), link.getNat64Prefix(),
+                    addresses, new HashSet<>(link.getRoutes()), List.copyOf(link.getDnsServers()),
+                    link.getDomains(), link.isPrivateDnsActive(), link.getPrivateDnsServerName());
         }
 
-        final String tag = kind + ":" + network;
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    Core.client(TunnelService.this).networkChanged(tag);
-                } catch (Exception e) {
-                    Log.e(TAG, "networkChanged", e);
+        String summary() {
+            boolean v4 = false;
+            boolean v6 = false;
+            for (RouteInfo route : routes) {
+                if (route.isDefaultRoute()) {
+                    if (route.getDestination().getAddress() instanceof Inet6Address) {
+                        v6 = true;
+                    } else {
+                        v4 = true;
+                    }
                 }
             }
-        }).start();
+            return "iface=" + name + " mtu=" + mtu + " addresses=" + addresses.size()
+                    + " default4=" + v4 + " default6=" + v6 + " nat64=" + (nat64 != null)
+                    + " dns=" + dns.size();
+        }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? ACTION_IDLE : intent.getAction();
+        long request = intent == null ? 0 : intent.getLongExtra(Boot.REQUEST, 0);
+
+        if (ACTION_STOP.equals(action)) {
+            stopTunnel();
+            return START_STICKY;
+        }
+
+        if (!showNote() && !Core.up() && !Core.turning()) {
+            Boot.finish(this, request, false);
+            stopSelfResult(startId);
+            return START_NOT_STICKY;
+        }
 
         if (ACTION_IDLE.equals(action)) {
-            showNote();
             new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -160,18 +256,18 @@ public class TunnelService extends VpnService {
             return START_STICKY;
         }
 
-        if (ACTION_STOP.equals(action)) {
-            bringDown();
-            return START_STICKY;
+        if (request == 0 || Boot.claim(request)) {
+            if (request != 0) {
+                resumeRequest = request;
+            }
+            bringUp(request);
         }
-
-        showNote();
-        bringUp();
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        Boot.finish(this, resumeRequest, false);
         if (watcher != null) {
             try {
                 getSystemService(ConnectivityManager.class).unregisterNetworkCallback(watcher);
@@ -179,6 +275,7 @@ public class TunnelService extends VpnService {
             }
             watcher = null;
         }
+        networkEvents.shutdownNow();
         bringDown();
         live = null;
         super.onDestroy();
@@ -186,7 +283,7 @@ public class TunnelService extends VpnService {
 
     @Override
     public void onRevoke() {
-        bringDown();
+        stopTunnel();
         super.onRevoke();
     }
 
@@ -281,14 +378,23 @@ public class TunnelService extends VpnService {
         if (net == null) {
             return null;
         }
+        Network active = net.getActiveNetwork();
+        Network best = null;
+        int rank = -1;
         for (Network one : net.getAllNetworks()) {
             NetworkCapabilities caps = net.getNetworkCapabilities(one);
-            if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
-                return one;
+            if (caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                continue;
+            }
+            int score = (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ? 2 : 0)
+                    + (one.equals(active) ? 1 : 0);
+            if (score > rank) {
+                best = one;
+                rank = score;
             }
         }
-        return null;
+        return best;
     }
 
     boolean bind(int socket) {
@@ -303,7 +409,6 @@ public class TunnelService extends VpnService {
         try {
             copy = ParcelFileDescriptor.fromFd(socket);
             under.bindSocket(copy.getFileDescriptor());
-            Core.say(this, "java: bind fd=" + socket + " to " + under + " " + describe(under));
             return true;
         } catch (Exception e) {
             Core.say(this, "java: bind fd=" + socket + " to " + under + " failed: " + e);
@@ -338,31 +443,6 @@ public class TunnelService extends VpnService {
         } catch (Exception e) {
             Core.say(this, "java: lookup " + host + " via " + under + " failed: " + e);
             return "";
-        }
-    }
-
-    String describe(Network network) {
-        try {
-            ConnectivityManager net = getSystemService(ConnectivityManager.class);
-            NetworkCapabilities caps = net.getNetworkCapabilities(network);
-            android.net.LinkProperties link = net.getLinkProperties(network);
-            String kind = "?";
-            if (caps != null) {
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                    kind = "wifi";
-                } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                    kind = "cell";
-                } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                    kind = "vpn";
-                }
-            }
-            return kind
-                    + " iface=" + (link == null ? "?" : link.getInterfaceName())
-                    + " addrs=" + (link == null ? "?" : link.getLinkAddresses())
-                    + " validated=" + (caps != null
-                        && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED));
-        } catch (Exception e) {
-            return "describe failed: " + e;
         }
     }
 
@@ -427,17 +507,31 @@ public class TunnelService extends VpnService {
         }
     }
 
-    private void bringUp() {
+    private void bringUp(long request) {
         turns.execute(new Runnable() {
             @Override
             public void run() {
+                if (request != 0 && !Boot.active(request)) {
+                    return;
+                }
                 if (Core.up()) {
+                    Boot.finish(TunnelService.this, request, true);
                     return;
                 }
                 Core.turning(TunnelService.this, true);
                 try {
                     Client client = Core.client(TunnelService.this);
+                    if (request != 0 && !Boot.active(request)) {
+                        return;
+                    }
                     client.connect();
+                    if (request != 0 && !Boot.active(request)) {
+                        client.disconnect();
+                        return;
+                    }
+                    if (!client.running()) {
+                        return;
+                    }
                     Core.readExit(TunnelService.this);
                     Core.mark(TunnelService.this, true, client.node());
                     startWatch();
@@ -449,6 +543,7 @@ public class TunnelService extends VpnService {
                     update(plain.isEmpty() ? getString(R.string.disconnected) : plain);
                     showNote();
                 } finally {
+                    Boot.finish(TunnelService.this, request, Core.up());
                     Core.turning(TunnelService.this, false);
                 }
             }
@@ -547,7 +642,7 @@ public class TunnelService extends VpnService {
         Notes.post(context);
     }
 
-    private void showNote() {
+    private boolean showNote() {
         try {
             if (Build.VERSION.SDK_INT >= 34) {
                 startForeground(Notes.ID, Notes.build(this),
@@ -555,8 +650,10 @@ public class TunnelService extends VpnService {
             } else {
                 startForeground(Notes.ID, Notes.build(this));
             }
+            return true;
         } catch (Exception e) {
             Log.e(TAG, "foreground", e);
+            return false;
         }
     }
 

@@ -7,7 +7,7 @@ MOD="$(go env GOMODCACHE)/github.com/quic-go/quic-go@${VER}"
 
 if [ ! -d "$MOD" ]; then
 	echo "качаю quic-go ${VER}..."
-	(cd "$ROOT" && go mod download github.com/quic-go/quic-go)
+	(cd "$ROOT" && go mod download "github.com/quic-go/quic-go@${VER}")
 fi
 [ -d "$MOD" ] || { echo "нет модуля: $MOD" >&2; exit 1; }
 
@@ -24,7 +24,7 @@ CIPMOD="$(go env GOMODCACHE)/github.com/quic-go/connect-ip-go@${CIP}"
 
 if [ ! -d "$CIPMOD" ]; then
 	echo "качаю connect-ip-go ${CIP}..."
-	(cd "$ROOT" && go mod download github.com/quic-go/connect-ip-go)
+	(cd "$ROOT" && go mod download "github.com/quic-go/connect-ip-go@${CIP}")
 fi
 [ -d "$CIPMOD" ] || { echo "нет модуля: $CIPMOD" >&2; exit 1; }
 

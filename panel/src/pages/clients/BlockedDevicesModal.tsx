@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Button, Dialog } from '@/components/ds';
-import { HttpUtil, IntlUtil } from '@/utils';
-import type { ClientDevice, ClientRecord } from '@/hooks/useClients';
-
-type Blocked = { id: number; tag: string; device: ClientDevice };
+import { AdminSearch } from '@/components/ui/AdminSearch';
+import { IntlUtil } from '@/utils';
+import { useAllClients } from '@/hooks/useClients';
+import { useFormSeed } from '@/hooks/useFormSeed';
+import { useClientAction } from './useClientAction';
 
 interface BlockedDevicesModalProps {
   open: boolean;
@@ -15,43 +16,42 @@ interface BlockedDevicesModalProps {
 
 export default function BlockedDevicesModal({ open, onOpenChange, onChanged }: BlockedDevicesModalProps) {
   const { t } = useTranslation();
-  const [rows, setRows] = useState<Blocked[] | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    const msg = await HttpUtil.get<ClientRecord[]>('/panel/api/clients/list', undefined, { silent: true });
-    const list = Array.isArray(msg?.obj) ? msg.obj : [];
-    setRows(list.flatMap((c) => (c.devices ?? [])
-      .filter((d) => d.blocked)
-      .map((device) => ({ id: c.id, tag: c.tag, device }))));
-  }, []);
-
-  useEffect(() => {
-    if (open) void load();
-  }, [open, load]);
-
-  const unblock = async ({ id, device }: Blocked) => {
-    setBusy(`${id}:${device.fingerprint}`);
-    await HttpUtil.post('/panel/api/clients/devices/block', { clientId: id, fingerprint: device.fingerprint, blocked: false });
-    await load();
-    setBusy(null);
-    onChanged();
-  };
+  const [search, setSearch] = useState('');
+  useFormSeed(open, '', () => setSearch(''));
+  const { data, error, isFetching, refetch } = useAllClients(open);
+  const rows = useMemo(() => (data ?? []).flatMap(({ id, uid, editBase, tag, devices }) =>
+    (devices ?? []).filter((d) => d.blocked).map((device) => ({
+      id, uid, editBase, tag, device, key: [uid, id, device.fingerprint].join('|'),
+    }))), [data]);
+  const { asking, busy, confirm } = useClientAction(open, [data?.[0]?.editBase, search].join('|'), onChanged);
+  const needle = search.trim().toLowerCase();
+  const visible = rows.filter(({ tag, device: d }) => !needle ||
+    [tag, d.fingerprint, d.model, d.platform, d.kind, d.version, d.ip].some((value) => value?.toLowerCase().includes(needle)));
 
   return (
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
       title={t('pages.clients.blockedDevices')}
+      confirmLoading={!!busy}
       autoHeight
     >
       <div className="ms">
-        {rows !== null && rows.length === 0 && <div className="ms-empty">{t('pages.clients.noBlockedDevices')}</div>}
-        {rows !== null && rows.length > 0 && (
-          <div className="ms-items">
-            {rows.map((row) => {
-              const { device: d } = row;
-              const key = `${row.id}:${d.fingerprint}`;
+        {error ? (
+          <div className="ms-error" role="alert">
+            <span>{error.message}</span>
+            <Button loading={isFetching} onClick={() => void refetch()}>{t('refresh')}</Button>
+          </div>
+        ) : !data || (isFetching && !rows.length) ? (
+          <div role="status">{t('loading')}</div>
+        ) : !rows.length ? (
+          <div className="ms-empty">{t('pages.clients.noBlockedDevices')}</div>
+        ) : (
+          <div className="ms-items" aria-busy={isFetching}>
+            <AdminSearch label={t('pages.clients.blockedSearch')} value={search} onChange={setSearch} />
+            {!visible.length && <div className="ms-empty">{t('noData')}</div>}
+            {visible.map((row) => {
+              const { device: d, key } = row;
               return (
                 <div key={key} className="ms-item">
                   <div className="ms-item__top">
@@ -61,13 +61,16 @@ export default function BlockedDevicesModal({ open, onOpenChange, onChanged }: B
                   <span className="ms-item__line">
                     {[d.platform, d.kind, d.version || t('pages.clients.noVersion')].filter(Boolean).join(' · ')}
                   </span>
-                  {d.ip && <span className="ms-item__line is-mono">{d.ip}</span>}
+                  <span className="ms-item__line is-mono">
+                    {[d.ip, d.fingerprint.slice(0, 12)].filter(Boolean).join(' · ')}
+                  </span>
                   <span className="ms-item__line">
                     {t('pages.clients.lastSeen')}: {d.lastSeen ? IntlUtil.formatDate(d.lastSeen) : '—'}
                   </span>
                   <div className="ms-item__acts">
-                    <Button size="sm" loading={busy === key} onClick={() => unblock(row)}>
-                      {t('pages.clients.unblockDevice', { defaultValue: 'Unblock' })}
+                    <Button size="sm" loading={busy === key} disabled={!!busy || isFetching}
+                      onClick={() => void confirm(key, row, 'devices/block', { fingerprint: d.fingerprint, blocked: false })}>
+                      {t(asking === key ? 'pages.clients.confirmShort' : 'pages.clients.unblockDevice')}
                     </Button>
                   </div>
                 </div>

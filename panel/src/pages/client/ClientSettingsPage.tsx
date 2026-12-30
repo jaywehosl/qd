@@ -13,10 +13,12 @@ import { useClientSettings } from '@/layouts/ClientSettingsController';
 import { resetAll } from '@/stores/notificationStore';
 import { VersionPill } from './UpdateButton';
 import RelaysCard, { useRelays } from './RelaysCard';
+import InterfaceReport from './InterfaceReport';
 import { useTheme } from '@/hooks/useTheme';
 import { HOST_EVENT, colsSwap, hostChecks, navLow, pageScale, phone, setColsSwap, setNavLow, setUiScale, uiScale, usePortrait } from '@/lib/phone';
 
 interface AboutPayload {
+  interfaceReport?: boolean;
   version?: string;
   tag?: string;
   up?: number;
@@ -176,8 +178,9 @@ export default function ClientSettingsPage() {
   });
 
   const doReset = useCallback(async () => {
-    await reset(true);
+    if (!await reset(true)) return;
     resetAll();
+    queryClient.removeQueries({ predicate: (q) => q.queryKey[0] !== 'client' });
     await queryClient.invalidateQueries({ queryKey: ['client'] });
     setConfirm(false);
     navigate('/client');
@@ -341,6 +344,7 @@ export default function ClientSettingsPage() {
 
             <div className="cset-head">{t('client.settings.diagnostics')}</div>
             <div className="cset-links">
+              {about?.interfaceReport && <InterfaceReport />}
               <button type="button" className="cset-link" onClick={() => void saveJournal()}>
                 <span className="cset-link__lead"><DownloadOutlined /></span>
                 <span className="cset-link__text">{t('client.settings.journalRow')}</span>

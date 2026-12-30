@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/windows"
 
@@ -21,26 +23,29 @@ const (
 )
 
 var (
-	errShortIP   = errors.New("windivert: IP packet shorter than its header")
-	errIPVersion = errors.New("windivert: unknown IP version")
-	errShut      = errors.New("windivert: the capture is closed")
+	errShortIP     = errors.New("windivert: IP packet shorter than its header")
+	errIPVersion   = errors.New("windivert: unknown IP version")
+	errShut        = errors.New("windivert: the capture is closed")
+	errNoInterface = errors.New("windivert: no matching interface for a reply")
 )
 
 type Source struct {
-	h         windows.Handle
-	lastIfIdx atomic.Uint32
-	rd        packet.Reader
-	wr        packet.Writer
-	sending   sync.Mutex
-	gate      sync.RWMutex
-	shut      bool
-	closing   atomic.Bool
+	h       windows.Handle
+	paths   returnPaths
+	rd      packet.Reader
+	wr      packet.Writer
+	sending sync.Mutex
+	gate    sync.RWMutex
+	shut    bool
+	closing atomic.Bool
 }
 
 func Open(dllPath, filter string, flags uint64) (*Source, error) {
 	if err := Load(dllPath); err != nil {
 		return nil, err
 	}
+	s := &Source{}
+	s.paths.reload()
 	h, err := open(filter, LayerNetwork, 0, flags)
 	if err != nil {
 		return nil, err
@@ -48,7 +53,8 @@ func Open(dllPath, filter string, flags uint64) (*Source, error) {
 	_ = setParam(h, ParamQueueLength, queueLenBoost)
 	_ = setParam(h, ParamQueueSize, queueSizeMax)
 
-	s := &Source{h: h}
+	s.h = h
+	s.paths.start()
 	s.rd = s.NewReader()
 	s.wr = s.NewWriter()
 	return s, nil
@@ -73,6 +79,8 @@ func (s *Source) NewWriter() packet.Writer {
 
 func (s *Source) Recv(ctx context.Context) ([]packet.Packet, error) { return s.rd.Recv(ctx) }
 
+func (s *Source) Monitor() *Monitor { return s.paths.monitor }
+
 func (s *Source) Send(pkts []packet.Packet) error {
 	s.sending.Lock()
 	defer s.sending.Unlock()
@@ -83,6 +91,8 @@ func (s *Source) Close() error {
 	if !s.closing.CompareAndSwap(false, true) {
 		return nil
 	}
+	s.paths.monitor.ended.Store(time.Now().UnixMilli())
+	close(s.paths.done)
 	_ = shutdown(s.h, ShutdownBoth)
 	s.gate.Lock()
 	defer s.gate.Unlock()
@@ -115,8 +125,8 @@ func (r *reader) Recv(ctx context.Context) ([]packet.Packet, error) {
 	if err != nil {
 		return out, err
 	}
-	if n := len(out); n > 0 && out[n-1].IfIndex != 0 {
-		r.s.lastIfIdx.Store(out[n-1].IfIndex)
+	for _, p := range out {
+		r.s.paths.observe(p)
 	}
 	r.out = out
 	return out, nil
@@ -125,24 +135,28 @@ func (r *reader) Recv(ctx context.Context) ([]packet.Packet, error) {
 const sendBytesMax = 1 << 20
 
 type writer struct {
-	s     *Source
-	buf   []byte
-	addrs []Address
+	s      *Source
+	buf    []byte
+	addrs  []Address
+	missed int
 }
 
 func (w *writer) Send(pkts []packet.Packet) error {
+	var missed error
 	for len(pkts) > 0 {
 		n, size := 0, 0
 		for n < len(pkts) && n < BatchMax && (n == 0 || size+len(pkts[n].Data) <= sendBytesMax) {
 			size += len(pkts[n].Data)
 			n++
 		}
-		if err := w.sendChunk(pkts[:n]); err != nil {
+		if err := w.sendChunk(pkts[:n]); err == errNoInterface {
+			missed = err
+		} else if err != nil {
 			return err
 		}
 		pkts = pkts[n:]
 	}
-	return nil
+	return missed
 }
 
 func (w *writer) Compose(fill func(dst []byte) ([]byte, bool)) (bool, bool) {
@@ -151,51 +165,66 @@ func (w *writer) Compose(fill func(dst []byte) ([]byte, bool)) (bool, bool) {
 	if !ok || len(buf) == start {
 		return false, false
 	}
-	w.buf = buf
-	var a Address
-	a.SetLayer(LayerNetwork)
-	a.SetOutbound(false)
-	a.SetIfIdx(w.s.lastIfIdx.Load())
-	w.addrs = append(w.addrs, a)
-	return true, len(w.addrs) >= BatchMax || len(w.buf) >= sendBytesMax
+	if w.address(packet.Packet{Data: buf[start:], Dir: packet.Inbound}) {
+		w.buf = buf
+	}
+	return true, len(w.addrs)+w.missed >= BatchMax || len(w.buf) >= sendBytesMax
 }
 
-func (w *writer) Flush() error {
-	if len(w.addrs) == 0 {
-		return nil
+func (w *writer) address(p packet.Packet) bool {
+	idx := path{p.IfIndex, p.SubIfIndex}
+	if p.Dir == packet.Inbound {
+		if idx.index == 0 {
+			idx = w.s.paths.reply(p.Data)
+		}
+		if idx.index == 0 {
+			w.missed++
+			w.s.paths.monitor.missing.Add(1)
+			w.s.paths.monitor.missingAt.Store(time.Now().UnixMilli())
+			w.s.paths.monitor.rescan()
+			return false
+		}
+		w.s.paths.monitor.bound.Add(1)
 	}
-	_, err := sendEx(w.s.h, w.buf, w.addrs)
-	w.buf = w.buf[:0]
-	w.addrs = w.addrs[:0]
-	return err
+	var a Address
+	a.SetLayer(LayerNetwork)
+	a.SetOutbound(p.Dir == packet.Outbound)
+	a.SetIfIdx(idx.index)
+	a.SetSubIfIdx(idx.sub)
+	w.addrs = append(w.addrs, a)
+	return true
 }
 
 func (w *writer) sendChunk(pkts []packet.Packet) error {
-	w.buf = w.buf[:0]
-	w.addrs = w.addrs[:0]
-	for i := range pkts {
-		p := &pkts[i]
-		if len(p.Data) == 0 {
-			continue
+	for _, p := range pkts {
+		if len(p.Data) != 0 && w.address(p) {
+			w.buf = append(w.buf, p.Data...)
 		}
-		w.buf = append(w.buf, p.Data...)
-		var a Address
-		a.SetLayer(LayerNetwork)
-		a.SetOutbound(p.Dir == packet.Outbound)
-		idx := p.IfIndex
-		if idx == 0 {
-			idx = w.s.lastIfIdx.Load()
-		}
-		a.SetIfIdx(idx)
-		w.addrs = append(w.addrs, a)
 	}
+	return w.Flush()
+}
+
+func (w *writer) Flush() error {
+	data, addrs, missed := w.buf, w.addrs, w.missed
+	w.buf, w.addrs, w.missed = w.buf[:0], w.addrs[:0], 0
 	w.s.gate.RLock()
 	defer w.s.gate.RUnlock()
 	if w.s.shut {
 		return errShut
 	}
-	_, err := sendEx(w.s.h, w.buf, w.addrs)
-	return err
+	n, err := sendEx(w.s.h, data, addrs)
+	if err == nil && n != uint(len(data)) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		w.s.paths.monitor.failed.Add(1)
+		w.s.paths.monitor.failedAt.Store(time.Now().UnixMilli())
+		return err
+	}
+	if missed > 0 {
+		return errNoInterface
+	}
+	return nil
 }
 
 func splitBatch(buf []byte, addrs []Address, out []packet.Packet) ([]packet.Packet, error) {
@@ -221,9 +250,10 @@ func splitBatch(buf []byte, addrs []Address, out []packet.Packet) ([]packet.Pack
 			dir = packet.Outbound
 		}
 		out = append(out, packet.Packet{
-			Data:    pkt,
-			Dir:     dir,
-			IfIndex: a.IfIdx(),
+			Data:       pkt,
+			Dir:        dir,
+			IfIndex:    a.IfIdx(),
+			SubIfIndex: a.SubIfIdx(),
 		})
 		off += n
 	}
@@ -268,7 +298,12 @@ func ipPacketLen(b []byte) (int, error) {
 		if len(b) < 20 {
 			return 0, errShortIP
 		}
-		return int(binary.BigEndian.Uint16(b[2:4])), nil
+		n := int(binary.BigEndian.Uint16(b[2:4]))
+		head := int(b[0]&15) * 4
+		if head < 20 || n < head {
+			return 0, errShortIP
+		}
+		return n, nil
 	case 6:
 		if len(b) < 40 {
 			return 0, errShortIP

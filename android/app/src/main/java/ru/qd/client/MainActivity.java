@@ -36,9 +36,11 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 
 import qdmobile.Client;
 
@@ -192,16 +194,17 @@ public class MainActivity extends Activity {
         }
 
         private String put(String name, byte[] bytes) {
+            File draft = null;
             try {
-                File draft = File.createTempFile("save", null, getCacheDir());
+                draft = File.createTempFile("save", null, getCacheDir());
                 try (OutputStream out = new java.io.FileOutputStream(draft)) {
                     out.write(bytes);
                 }
-                String said = shelve(name, draft);
-                draft.delete();
-                return said;
+                return shelve(name, draft);
             } catch (Exception e) {
                 return getString(R.string.not_saved, e.getMessage());
+            } finally {
+                if (draft != null) draft.delete();
             }
         }
     }
@@ -211,29 +214,48 @@ public class MainActivity extends Activity {
         row.put(MediaStore.Downloads.DISPLAY_NAME, name);
         row.put(MediaStore.Downloads.MIME_TYPE, name.endsWith(".txt") ? "text/plain" : "application/octet-stream");
         row.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+        row.put(MediaStore.Downloads.IS_PENDING, 1);
 
         Uri put = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, row);
         if (put == null) {
             return getString(R.string.not_saved, getString(R.string.no_file));
         }
 
-        long written = 0;
-        byte[] buf = new byte[8192];
-        try (OutputStream out = getContentResolver().openOutputStream(put)) {
-            for (File part : parts) {
-                if (!part.exists()) {
-                    continue;
-                }
-                try (InputStream in = new FileInputStream(part)) {
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        out.write(buf, 0, n);
-                        written += n;
+        boolean published = false;
+        try {
+            long written = 0;
+            byte[] buf = new byte[8192];
+            MessageDigest source = MessageDigest.getInstance("SHA-256");
+            try (OutputStream out = getContentResolver().openOutputStream(put)) {
+                if (out == null) throw new IOException(getString(R.string.no_file));
+                for (File part : parts) {
+                    if (!part.exists()) continue;
+                    try (InputStream in = new FileInputStream(part)) {
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                            source.update(buf, 0, n);
+                            written += n;
+                        }
                     }
                 }
             }
+            if (written == 0) throw new IOException(getString(R.string.no_file));
+            MessageDigest saved = MessageDigest.getInstance("SHA-256");
+            try (InputStream in = getContentResolver().openInputStream(put)) {
+                if (in == null) throw new IOException(getString(R.string.no_file));
+                int n;
+                while ((n = in.read(buf)) > 0) saved.update(buf, 0, n);
+            }
+            if (!MessageDigest.isEqual(saved.digest(), source.digest())) throw new IOException("SHA-256");
+            row.clear();
+            row.put(MediaStore.Downloads.IS_PENDING, 0);
+            if (getContentResolver().update(put, row, null, null) != 1) throw new IOException(getString(R.string.no_file));
+            published = true;
+            return "Downloads/" + name + " (" + Math.max(1, written / 1024) + " KB)";
+        } finally {
+            if (!published) getContentResolver().delete(put, null, null);
         }
-        return "Downloads/" + name + " (" + Math.max(1, written / 1024) + " KB)";
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -348,7 +370,10 @@ public class MainActivity extends Activity {
         }, 4000);
 
         handle(getIntent());
-        Notes.wake(this);
+        boolean resuming = Boot.resume(this, false);
+        if (!resuming) {
+            Notes.wake(this);
+        }
 
         new Thread(new Runnable() {
             @Override
@@ -368,7 +393,7 @@ public class MainActivity extends Activity {
 
                     Core.readExit(MainActivity.this);
                     String behaviour = new JSONObject(client.settingsJSON()).optString("manualBehaviour", "open");
-                    if (Core.ready() && !Core.up()
+                    if (!resuming && Core.ready() && !Core.up()
                             && ("connect".equals(behaviour) || "openConnect".equals(behaviour))) {
                         consent();
                     }

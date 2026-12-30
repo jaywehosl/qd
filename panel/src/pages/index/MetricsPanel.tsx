@@ -17,12 +17,11 @@ const SystemHistoryPanel = lazy(() => import('./SystemHistoryModal'));
 
 export default function MetricsPanel() {
   const { t } = useTranslation();
-  const { open, notifyOpen } = useMetricsPanel();
+  const { open, notifyOpen, backupOpen, operationRef, setBackupOpen } = useMetricsPanel();
   const { status, refresh } = useStatusQuery();
   const [messageApi, messageContextHolder] = message.useMessage();
   useEffect(() => { setMessageInstance(messageApi); }, [messageApi]);
 
-  const [backupOpen, setBackupOpen] = useState(false);
   const [restartAsk, setRestartAsk] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [chartsSeen, setChartsSeen] = useState(false);
@@ -56,7 +55,7 @@ export default function MetricsPanel() {
     <>
       {messageContextHolder}
 
-      <div className={`metrics-bar ${open ? 'is-open' : ''}`} aria-hidden={!open}>
+      <div className={`metrics-bar ${open ? 'is-open' : ''}`} aria-hidden={!open} inert={!open}>
         <div className="mb-container">
           <div className="mb-center">
             <div className="vertical-tabs-container mb-controls">
@@ -80,7 +79,7 @@ export default function MetricsPanel() {
       </div>
 
       <LazyMount when={backupOpen}>
-        <BackupModal open={backupOpen} onClose={() => setBackupOpen(false)} />
+        <BackupModal open={backupOpen} operationRef={operationRef} onClose={() => setBackupOpen(false)} />
       </LazyMount>
       <Dialog
         open={restartAsk}

@@ -37,6 +37,16 @@ public final class Core {
 
     private static final Host HOST = new Host() {
         @Override
+        public byte[] seal(String binding, byte[] data) throws Exception {
+            return DeviceVault.seal(binding, data);
+        }
+
+        @Override
+        public byte[] unseal(String binding, byte[] data) throws Exception {
+            return DeviceVault.unseal(binding, data);
+        }
+
+        @Override
         public long establish(String plan) {
             TunnelService live = TunnelService.current();
             return live == null ? -1 : live.establish(plan);
@@ -202,40 +212,36 @@ public final class Core {
     }
 
     public static String plain(String raw) {
-        String why = raw == null ? "" : raw.toLowerCase(java.util.Locale.ROOT);
-        if (why.contains("stopped before the tunnel came up")) {
+        if (raw != null && raw.contains("stopped before the tunnel came up")) {
             return "";
         }
-        if (why.contains("too old") || why.contains("update qd")) {
-            return text(R.string.err_too_old);
+        switch (raw == null ? "" : raw) {
+            case "C101": return text(R.string.fault_c101);
+            case "C102": return text(R.string.fault_c102);
+            case "C103": return text(R.string.fault_c103);
+            case "C104": return text(R.string.fault_c104);
+            case "C105": return text(R.string.fault_c105);
+            case "C106": return text(R.string.fault_c106);
+            case "C201": return text(R.string.fault_c201);
+            case "C202": return text(R.string.fault_c202);
+            case "C203": return text(R.string.fault_c203);
+            case "C204": return text(R.string.fault_c204);
+            case "C205": return text(R.string.fault_c205);
+            case "C206": return text(R.string.fault_c206);
+            case "C207": return text(R.string.fault_c207);
+            case "C208": return text(R.string.fault_c208);
+            case "C209": return text(R.string.fault_c209);
+            case "C210": return text(R.string.fault_c210);
+            case "C211": return text(R.string.fault_c211);
+            case "C212": return text(R.string.fault_c212);
+            case "C213": return text(R.string.fault_c213);
+            case "C301": return text(R.string.fault_c301);
+            case "C302": return text(R.string.fault_c302);
+            case "C401": return text(R.string.fault_c401);
+            case "C402": return text(R.string.fault_c402);
+            case "C403": return text(R.string.fault_c403);
+            default: return text(R.string.fault_c100);
         }
-        if (why.contains("refused this subscription") || why.contains("disabled by the administrator")
-                || why.contains("no longer valid")) {
-            return text(R.string.err_refused);
-        }
-        if (why.contains("expired")) {
-            return text(R.string.err_expired);
-        }
-        if (why.contains("blocked by the administrator")) {
-            return text(R.string.err_blocked);
-        }
-        if (why.contains("allowance of devices")) {
-            return text(R.string.err_devices);
-        }
-        if (why.contains("nothing imported") || why.contains("no network key")) {
-            return text(R.string.err_no_subscription);
-        }
-        if (why.contains("no entrypoint to dial")) {
-            return text(R.string.err_no_servers);
-        }
-        if (why.contains("refused to establish the tunnel") || why.contains("establish")) {
-            return text(R.string.err_vpn_refused);
-        }
-        if (why.contains("no entrypoint answered") || why.contains("deadline exceeded")
-                || why.contains("timeout")) {
-            return text(R.string.err_no_answer);
-        }
-        return text(R.string.err_connect_failed);
     }
 
     static String text(int id, Object... args) {

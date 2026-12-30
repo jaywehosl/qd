@@ -3,9 +3,7 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -15,6 +13,7 @@ import (
 
 	"github.com/jaywehosl/qd/internal/blocklist"
 	"github.com/jaywehosl/qd/internal/dnsproxy"
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/netstate"
 	"github.com/jaywehosl/qd/internal/qdcrypt"
 	"github.com/jaywehosl/qd/internal/qsrv"
@@ -23,35 +22,47 @@ import (
 )
 
 type nodeInfo struct {
-	ID        int     `json:"id"`
-	Tag       string  `json:"tag"`
-	Role      string  `json:"role"`
-	Revision  int     `json:"revision"`
-	UptimeSec int64   `json:"uptimeSecs"`
-	Platform  string  `json:"platform"`
-	Version   string  `json:"version"`
-	CPUPct    float64 `json:"cpuPct"`
-	MemPct    float64 `json:"memPct"`
+	Joining      bool                 `json:"joining,omitempty"`
+	Started      int64                `json:"started"`
+	Restore      *store.RestoreResult `json:"restore,omitempty"`
+	Change       *store.Change        `json:"change,omitempty"`
+	Busy         string               `json:"busy,omitempty"`
+	Actor        string               `json:"actor,omitempty"`
+	UID          string               `json:"uid"`
+	Network      string               `json:"network"`
+	Digest       string               `json:"digest"`
+	PendingUntil int64                `json:"pendingUntil,omitempty"`
+	ID           int                  `json:"id"`
+	Tag          string               `json:"tag"`
+	Role         string               `json:"role"`
+	Revision     int                  `json:"revision"`
+	UptimeSec    int64                `json:"uptimeSecs"`
+	Platform     string               `json:"platform"`
+	Version      string               `json:"version"`
+	CPUPct       float64              `json:"cpuPct"`
+	MemPct       float64              `json:"memPct"`
 }
 
 type controlState struct {
-	tag        string
-	role       string
-	address    string
-	uuid       string
-	enable     bool
-	key        string
-	id         int
-	port       int
-	base       atomic.Pointer[store.DB]
-	dbPath     string
-	tookAt     time.Time
-	tookChunks int
-	started    time.Time
-	syncing    sync.Mutex
-	metrics    *metrics
-	logs       *logRing
-	restart    func()
+	bootstrapUID string
+	tag          string
+	role         string
+	address      string
+	uuid         string
+	enable       bool
+	key          string
+	id           int
+	port         int
+	base         atomic.Pointer[store.DB]
+	dbPath       string
+	admin        sync.RWMutex
+	lease        writeLease
+	upload       *incomingDB
+	started      time.Time
+	syncing      sync.Mutex
+	metrics      *metrics
+	logs         *logRing
+	restart      func()
 
 	netKey  *qdcrypt.Key
 	dnsUp   string
@@ -89,33 +100,132 @@ func (state *controlState) mayAdminister(auth string) bool {
 		return false
 	}
 	for _, c := range clients {
-		if c.Admin && c.Enable && auth == c.UUID {
+		if c.Admin && c.Enable && auth == c.UUID && (c.ExpiryAt == 0 || c.ExpiryAt > time.Now().UnixMilli()) {
 			return true
 		}
 	}
 	return false
 }
 
+func (state *controlState) joining(network *netstate.State) bool {
+	if state.bootstrapUID == "" {
+		return false
+	}
+	self := network.Node(state.id)
+	return self != nil && self.UID == state.bootstrapUID
+}
+
 func handleControl(state *controlState, req request) response {
-	if !clientOps[req.Op] && !state.mayAdminister(req.Auth) {
-		return response{OK: false, Error: "not an administrator of this network"}
+	edit := editOps[req.Op]
+	write := edit || netstate.Maintenance(req.Op)
+	if write || strings.HasPrefix(req.Op, "db.") {
+		state.admin.Lock()
+		defer state.admin.Unlock()
+	} else if req.Op != "dns" {
+		state.admin.RLock()
+		defer state.admin.RUnlock()
+	}
+	if !clientOps[req.Op] {
+		if !state.mayAdminister(req.Auth) {
+			return response{Code: fault.Access, Error: "not an administrator of this network"}
+		}
+		if !state.enable && req.Op != "db.editStatus" && req.Op != "db.release" && req.Op != "db.status" {
+			_, pending, retired, err := state.data().SubscriptionVersion(state.id)
+			if err != nil {
+				return rejected(err)
+			}
+			if retired && !pending {
+				return response{Code: fault.Excluded, Error: "this installation was removed from the network"}
+			}
+		}
 	}
 
-	if writeOps[req.Op] {
+	if write {
+		var b struct{ Lease string }
+		if err := json.Unmarshal(req.Body, &b); err != nil {
+			return rejected(err)
+		}
+		if err := state.requireLease(req.Auth, b.Lease, "edit"); err != nil {
+			return rejected(err)
+		}
+		if op, err := state.data().Pending(); err != nil {
+			return rejected(err)
+		} else if op != nil {
+			return response{Code: fault.Awaiting, Error: "a restore awaits confirmation"}
+		}
 		defer state.traceWrite(req)()
+		if edit {
+			return state.editConfig(req)
+		}
+		switch req.Op {
+		case "sessions.reset", "addresses.forget", "exits.forget":
+			var target struct {
+				ClientID int
+				UID      string
+				Base     store.Stamp
+			}
+			if err := json.Unmarshal(req.Body, &target); err != nil {
+				return rejected(err)
+			}
+			s, err := state.data().Snapshot()
+			if err != nil {
+				return rejected(err)
+			}
+			if s.Stamp() != target.Base || !s.HasClient(target.ClientID, target.UID) {
+				return response{Code: fault.Changed, Error: "client changed, refresh the list"}
+			}
+		}
 	}
 
 	switch req.Op {
+	case "db.reserve", "db.release":
+		return state.reserve(req)
+	case "admin.history":
+		rows, err := state.data().Journal()
+		if err != nil {
+			return rejected(err)
+		}
+		return reply(req, rows)
 	case "hello":
-		revision, _ := state.data().Version()
+		config, err := state.data().Snapshot()
+		if err != nil {
+			return rejected(err)
+		}
+		self := config.Node(state.id)
+		if self == nil {
+			return response{Code: fault.Identity, Error: "local node is absent from the configuration"}
+		}
+		var until int64
+		if p, err := state.data().Pending(); err != nil {
+			return rejected(err)
+		} else if p != nil {
+			until = p.Deadline
+		}
 		latest := state.metrics.Latest()
+		var mode, actor string
+		if state.lease.active() {
+			mode, actor = state.lease.mode, state.lease.actor
+		}
+		restore := state.data().LastRestore()
+		if until > 0 {
+			mode = "restore"
+			if restore != nil {
+				actor = restore.Actor
+			}
+		}
 		return reply(req, nodeInfo{
+			Joining: state.joining(&config.State),
+			Started: state.started.UnixMilli(),
+			Restore: restore,
+			Change:  state.data().LastChange(config.Revision),
+			Busy:    mode, Actor: actor,
+			UID: self.UID, Network: config.NetworkID(), Digest: config.Stamp().Digest, PendingUntil: until,
 			CPUPct:    latest.CPU,
 			MemPct:    latest.Mem,
 			ID:        state.id,
 			Tag:       state.tag,
 			Role:      state.role,
-			Revision:  revision,
+			Revision:  config.Revision,
 			UptimeSec: int64(time.Since(state.started).Seconds()),
 			Platform:  runtime.GOOS + "/" + runtime.GOARCH,
 			Version:   version,
@@ -127,54 +237,49 @@ func handleControl(state *controlState, req request) response {
 			deviceClaim
 		}
 		json.Unmarshal(req.Body, &body)
+		var revision int
+		var pending bool
 		if body.Token != "" {
+			var retired bool
+			var err error
+			revision, pending, retired, err = state.data().SubscriptionVersion(state.id)
+			if err != nil {
+				return response{Error: "subscription status unavailable"}
+			}
+			if retired && !pending {
+				return response{Code: fault.Retired, Error: "node removed from the network"}
+			}
 			state.watch.Checked(qdcrypt.SessionID(body.Token), body.Fingerprint)
 		}
-		return reply(req, state.whoami(body.Token, body.deviceClaim))
-
-	case "nodes.list":
-		return read(req, state.data().Nodes)
-	case "entrypoints.list":
-		return read(req, state.data().Entrypoints)
-	case "groups.list":
-		return read(req, state.data().Groups)
-	case "clients.list":
-		return read(req, state.data().Clients)
-
-	case "nodes.save":
-		answer := state.wrote(merged(state, req, state.data().Nodes,
-			func(n netstate.Node) int { return n.ID }, state.data().SaveNode), true)
-		state.followPort()
-		return answer
-	case "entrypoints.save":
-		return state.wrote(merged(state, req, state.data().Entrypoints,
-			func(e netstate.Entrypoint) int { return e.ID }, state.data().SaveEntrypoint), true)
-	case "groups.save":
-		return state.wrote(merged(state, req, state.data().Groups,
-			func(g netstate.Group) int { return g.ID }, state.data().SaveGroup), false)
-	case "clients.save":
-		id, stays := state.adminAfter(req.Body)
-		if why := state.lastAdmin(id, stays); why != "" {
-			return response{OK: false, Error: why}
+		answer := state.whoami(body.Token, body.deviceClaim)
+		if answer["joining"] == true {
+			return response{Code: fault.NoEntry, Error: "node awaiting its initial synchronization"}
 		}
-		return state.wrote(merged(state, req, state.data().Clients,
-			func(c netstate.Client) int { return c.ID }, state.data().SaveClient), false)
+		if pending {
+			answer["restoring"] = true
+		}
+		if answer["known"] == true {
+			answer["revision"] = revision
+		}
+		return reply(req, answer)
 
-	case "nodes.delete":
-		return state.wrote(remove(state, req, state.data().DeleteNode), true)
-	case "entrypoints.delete":
-		return state.wrote(remove(state, req, state.data().DeleteEntrypoint), true)
-	case "groups.delete":
-		return state.wrote(remove(state, req, state.data().DeleteGroup), false)
-	case "clients.delete":
-		var going struct {
-			ID int `json:"id"`
+	case "panel.view", "nodes.list", "entrypoints.list", "groups.list", "clients.list", "dns.records", "network.settings":
+		config, err := state.data().Snapshot()
+		if err != nil {
+			return rejected(err)
 		}
-		json.Unmarshal(req.Body, &going)
-		if why := state.lastAdmin(going.ID, false); why != "" {
-			return response{OK: false, Error: why}
+		if state.joining(&config.State) {
+			return response{Code: fault.Joining, Error: "node awaiting its initial synchronization"}
 		}
-		return state.wrote(remove(state, req, state.data().DeleteClient), false)
+		stamp := config.Stamp()
+		var read struct{ Expected *store.Stamp }
+		if len(req.Body) > 0 && json.Unmarshal(req.Body, &read) != nil {
+			return response{Error: "invalid read request"}
+		}
+		if read.Expected != nil && *read.Expected != stamp {
+			return response{Code: fault.Changed, Error: "configuration changed during read"}
+		}
+		return reply(req, config.Rows(req.Op, stamp))
 
 	case "status":
 		return reply(req, state.machineStatus())
@@ -206,52 +311,27 @@ func handleControl(state *controlState, req request) response {
 
 	case "sessions.reset":
 		var body struct {
+			ClientID int      `json:"clientId"`
 			Sessions []uint32 `json:"sessions"`
 		}
-		json.Unmarshal(req.Body, &body)
-		clients, _ := state.data().Clients()
-		owner := map[uint32]int{}
-		for _, c := range clients {
-			if c.UUID != "" {
-				owner[qdcrypt.SessionID(c.UUID)] = c.ID
-			}
+		if err := json.Unmarshal(req.Body, &body); err != nil || body.ClientID <= 0 || len(body.Sessions) != 1 {
+			return response{Error: "expected one client session"}
 		}
-		for _, id := range body.Sessions {
-			state.node.Reset(id)
-			if client, known := owner[id]; known {
-				state.data().ResetTraffic(client)
-			}
-		}
-		return reply(req, map[string]int{"reset": len(body.Sessions)})
-
-	case "devices.block":
-		var body struct {
-			ClientID    int    `json:"clientId"`
-			Fingerprint string `json:"fingerprint"`
-			Blocked     bool   `json:"blocked"`
-		}
-		if err := json.Unmarshal(req.Body, &body); err != nil {
-			return response{OK: false, Error: err.Error()}
-		}
-		if err := state.data().BlockDevice(body.ClientID, body.Fingerprint, body.Blocked); err != nil {
-			return response{OK: false, Error: err.Error()}
-		}
-		state.bumpAfterWrite()
-		return reply(req, map[string]bool{"blocked": body.Blocked})
-
-	case "devices.forget":
-		var body struct {
-			ClientID    int    `json:"clientId"`
-			Fingerprint string `json:"fingerprint"`
-		}
-		if err := json.Unmarshal(req.Body, &body); err != nil {
-			return response{OK: false, Error: err.Error()}
-		}
-		gone, err := state.data().ForgetDevice(body.ClientID, body.Fingerprint)
+		clients, err := state.data().Clients()
 		if err != nil {
-			return response{OK: false, Error: err.Error()}
+			return rejected(err)
 		}
-		return reply(req, map[string]int{"forgotten": gone})
+		for _, c := range clients {
+			if c.ID != body.ClientID || c.UUID == "" || qdcrypt.SessionID(c.UUID) != body.Sessions[0] {
+				continue
+			}
+			if err = state.data().ResetTraffic(c.ID); err != nil {
+				return rejected(err)
+			}
+			state.node.Reset(body.Sessions[0])
+			return reply(req, map[string]int{"reset": 1})
+		}
+		return response{Code: fault.Changed, Error: "client changed before resetting traffic"}
 
 	case "exits.forget":
 		var body struct {
@@ -259,11 +339,11 @@ func handleControl(state *controlState, req request) response {
 			NodeID   int `json:"nodeId"`
 		}
 		if err := json.Unmarshal(req.Body, &body); err != nil {
-			return response{OK: false, Error: err.Error()}
+			return rejected(err)
 		}
 		gone, err := state.data().ForgetExit(body.ClientID, body.NodeID)
 		if err != nil {
-			return response{OK: false, Error: err.Error()}
+			return rejected(err)
 		}
 		return reply(req, map[string]int{"forgotten": gone})
 
@@ -273,7 +353,7 @@ func handleControl(state *controlState, req request) response {
 			IP       string `json:"ip"`
 		}
 		if err := json.Unmarshal(req.Body, &body); err != nil {
-			return response{OK: false, Error: err.Error()}
+			return rejected(err)
 		}
 		gone, err := 0, error(nil)
 		if body.IP == "" {
@@ -282,84 +362,12 @@ func handleControl(state *controlState, req request) response {
 			gone, err = state.data().ForgetAddress(body.ClientID, body.IP)
 		}
 		if err != nil {
-			return response{OK: false, Error: err.Error()}
+			return rejected(err)
 		}
 		return reply(req, map[string]int{"forgotten": gone})
 
-	case "network.settings":
-		settings, err := state.data().NetworkSettings()
-		if err != nil {
-			return response{OK: false, Error: err.Error()}
-		}
-		return reply(req, settings)
-
-	case "network.settings.save":
-		body, err := state.data().NetworkSettings()
-		if err != nil {
-			return response{OK: false, Error: err.Error()}
-		}
-		was := body
-		if err := json.Unmarshal(req.Body, &body); err != nil {
-			return response{OK: false, Error: err.Error()}
-		}
-
-		if body == was {
-			return reply(req, was)
-		}
-
-		if err := state.data().SaveNetworkSettings(body); err != nil {
-			return response{OK: false, Error: err.Error()}
-		}
-		state.bumpAfterWrite()
-		state.reloadResolver()
-		settings, err := state.data().NetworkSettings()
-		if err != nil {
-			return response{OK: false, Error: err.Error()}
-		}
-		state.node.Retune(tunablesFrom(settings))
-		state.syncSessions()
-
-		said := map[string]any{"settings": settings, "restarting": false}
-		if moved := movedWhat(was, settings); moved != "" {
-			fmt.Printf("datapath   %s changed the listener, restarting\n", moved)
-			state.restartSoon()
-			said["restarting"] = true
-			said["moved"] = moved
-		}
-		return reply(req, said)
-
 	case "dns":
 		return state.resolve(req)
-
-	case "dns.records":
-		return read(req, state.data().DNSRecords)
-
-	case "dns.records.save":
-		var body store.DNSRecord
-		if err := json.Unmarshal(req.Body, &body); err != nil {
-			return response{OK: false, Error: err.Error()}
-		}
-		id, err := state.data().SaveDNSRecord(body)
-		if err != nil {
-			return response{OK: false, Error: err.Error()}
-		}
-		state.bumpAfterWrite()
-		state.reloadResolver()
-		return reply(req, map[string]int{"id": id})
-
-	case "dns.records.delete":
-		var body struct {
-			ID int `json:"id"`
-		}
-		if err := json.Unmarshal(req.Body, &body); err != nil {
-			return response{OK: false, Error: err.Error()}
-		}
-		if err := state.data().DeleteDNSRecord(body.ID); err != nil {
-			return response{OK: false, Error: err.Error()}
-		}
-		state.bumpAfterWrite()
-		state.reloadResolver()
-		return reply(req, map[string]int{"id": body.ID})
 
 	case "dns.stats":
 		var said struct {
@@ -386,29 +394,37 @@ func handleControl(state *controlState, req request) response {
 		return reply(req, map[string]bool{"flushed": true})
 
 	case "clients.stats":
+		clients, err := state.data().Clients()
+		if err != nil {
+			return rejected(err)
+		}
+		identities := make(map[int]string, len(clients))
+		for _, c := range clients {
+			identities[c.ID] = c.UID
+		}
 		traffic, err := state.data().Traffic()
 		if err != nil {
-			return response{OK: false, Error: err.Error()}
+			return rejected(err)
 		}
 		addresses, err := state.data().Addresses()
 		if err != nil {
-			return response{OK: false, Error: err.Error()}
+			return rejected(err)
 		}
 		devices, err := state.data().Devices()
 		if err != nil {
-			return response{OK: false, Error: err.Error()}
+			return rejected(err)
 		}
 		mine, err := state.data().TrafficFrom(state.id)
 		if err != nil {
-			return response{OK: false, Error: err.Error()}
+			return rejected(err)
 		}
 		exits, err := state.data().Exits()
 		if err != nil {
-			return response{OK: false, Error: err.Error()}
+			return rejected(err)
 		}
 		return reply(req, map[string]any{
 			"traffic": traffic, "mine": mine, "addresses": addresses, "devices": devices,
-			"exits": exits,
+			"exits": exits, "identities": identities,
 		})
 
 	case "sessions":
@@ -448,8 +464,10 @@ func handleControl(state *controlState, req request) response {
 	case "db.get":
 		return state.dbRead(req)
 
-	case "db.put":
+	case "db.stage":
 		return state.dbWrite(req)
+	case "db.apply", "db.status", "db.confirm", "db.rollback", "db.ancestor", "db.discard", "db.removed", "db.editStatus":
+		return state.dbCommand(req)
 
 	default:
 		return response{OK: false, Error: fmt.Sprintf("unknown op %q", req.Op)}
@@ -525,6 +543,9 @@ func (state *controlState) whoami(token string, claim deviceClaim) map[string]an
 	if err != nil {
 		return map[string]any{"admin": false}
 	}
+	if state.joining(network) {
+		return map[string]any{"joining": true}
+	}
 
 	for _, c := range network.Clients {
 		if c.UUID != token {
@@ -533,14 +554,14 @@ func (state *controlState) whoami(token string, claim deviceClaim) map[string]an
 
 		settings, _ := state.data().NetworkSettings()
 		group := network.Group(c.GroupID)
-		expired := c.ExpiryAt > 0 && c.ExpiryAt < time.Now().UnixMilli()
+		expired := c.ExpiryAt > 0 && c.ExpiryAt <= time.Now().UnixMilli()
 		answer := map[string]any{
 			"allowExit":      c.MayExit(group),
 			"refreshMinutes": settings.RefreshMinutes,
 			"fixedRate":      settings.BrutalMbit,
 			"bbrProfile":     settings.BBRProfile,
 			"known":          true,
-			"admin":          c.Admin && c.Enable,
+			"admin":          c.Admin && c.Enable && !expired,
 			"tag":            c.Tag,
 			"id":             c.ID,
 			"enable":         c.Enable,
@@ -548,7 +569,7 @@ func (state *controlState) whoami(token string, claim deviceClaim) map[string]an
 			"carried":        c.Enable && !expired && state.enable && state.servesClients() && state.carries(network, group),
 			"entrypoints":    reachableBy(network, group),
 		}
-		if c.Admin && c.Enable {
+		if c.Admin && c.Enable && !expired {
 			answer["peers"] = peerAddresses(network)
 		}
 		if _, list := state.ech.current(); len(list) > 0 {
@@ -560,12 +581,14 @@ func (state *controlState) whoami(token string, claim deviceClaim) map[string]an
 			if verdict == update.Required && answer["carried"] == true {
 				answer["carried"] = false
 				answer["refused"] = fmt.Sprintf("This client is too old for the network: update qd to %s.", settings.ClientVersion)
+				answer["refusalCode"] = fault.Outdated
 			}
 		}
 		if answer["carried"] == true {
-			if refused := state.admit(c, group, claim); refused != "" {
+			if refused := state.admit(c, group, claim); refused != nil {
 				answer["carried"] = false
-				answer["refused"] = refused
+				answer["refused"] = refused.Error()
+				answer["refusalCode"] = fault.Of(refused)
 			}
 		} else if c.Enable && !expired {
 			state.seeAgain(c, claim)
@@ -574,17 +597,6 @@ func (state *controlState) whoami(token string, claim deviceClaim) map[string]an
 	}
 
 	return map[string]any{"known": false, "admin": false, "carried": false}
-}
-
-func (state *controlState) wrote(answer response, self bool) response {
-	if !answer.OK {
-		return answer
-	}
-	if self {
-		state.applySelf()
-	}
-	state.syncSessions()
-	return answer
 }
 
 func (state *controlState) selfRow() (netstate.Node, bool) {
@@ -673,14 +685,6 @@ func (state *controlState) machineStatus() map[string]any {
 	}
 }
 
-func read[T any](req request, list func() ([]T, error)) response {
-	rows, err := list()
-	if err != nil {
-		return response{OK: false, Error: err.Error()}
-	}
-	return reply(req, rows)
-}
-
 func (state *controlState) followPort() {
 	if state.id == 0 {
 		return
@@ -700,81 +704,12 @@ func (state *controlState) followPort() {
 	}
 }
 
-func merged[T any](state *controlState, req request, list func() ([]T, error),
-	idOf func(T) int, write func(T, int64) (int, error)) response {
-
-	var head struct {
-		ID int `json:"id"`
-	}
-	json.Unmarshal(req.Body, &head)
-
-	var row T
-	var before []byte
-	found := false
-	if head.ID > 0 {
-		rows, err := list()
-		if err != nil {
-			return response{OK: false, Error: err.Error()}
-		}
-		for _, existing := range rows {
-			if idOf(existing) == head.ID {
-				before, _ = json.Marshal(existing)
-				row, found = existing, true
-				break
-			}
-		}
-	}
-	if err := json.Unmarshal(req.Body, &row); err != nil {
-		return response{OK: false, Error: err.Error()}
-	}
-
-	after, _ := json.Marshal(row)
-	if found && bytes.Equal(before, after) {
-		revision, _ := state.data().Version()
-		return reply(req, map[string]int{"id": head.ID, "revision": revision})
-	}
-
-	now := time.Now().UnixMilli()
-	id, err := write(row, now)
-	if err != nil {
-		return response{OK: false, Error: err.Error()}
-	}
-	revision, _ := state.data().Settle(wanted(req), now)
-	return reply(req, map[string]int{"id": id, "revision": revision})
-}
-
-func remove(state *controlState, req request, drop func(int) error) response {
-	var body struct {
-		ID int `json:"id"`
-	}
-	if err := json.Unmarshal(req.Body, &body); err != nil {
-		return response{OK: false, Error: err.Error()}
-	}
-	if err := drop(body.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
-		return response{OK: false, Error: err.Error()}
-	}
-	revision, _ := state.data().Settle(wanted(req), time.Now().UnixMilli())
-	return reply(req, map[string]int{"id": body.ID, "revision": revision})
-}
-
-func wanted(req request) int {
-	var head struct {
-		Revision int `json:"revision"`
-	}
-	json.Unmarshal(req.Body, &head)
-	return head.Revision
-}
-
 func reply(req request, body any) response {
 	encoded, err := json.Marshal(body)
 	if err != nil {
-		return response{OK: false, Error: err.Error()}
+		return rejected(err)
 	}
 	return response{OK: true, Body: encoded}
-}
-
-func (state *controlState) bumpAfterWrite() {
-	state.data().Bump(time.Now().UnixMilli())
 }
 
 func (state *controlState) mySession() uint32 {
@@ -784,15 +719,15 @@ func (state *controlState) mySession() uint32 {
 	return qdcrypt.SessionID(state.uuid)
 }
 
-var writeOps = map[string]bool{
+var editOps = map[string]bool{
 	"nodes.save": true, "nodes.delete": true,
 	"entrypoints.save": true, "entrypoints.delete": true,
-	"groups.save": true, "groups.delete": true,
+	"groups.members": true, "groups.save": true, "groups.delete": true,
 	"clients.save": true, "clients.delete": true,
 	"network.settings.save": true,
 	"dns.records.save":      true, "dns.records.delete": true,
 	"devices.block":  true,
-	"sessions.reset": true, "db.put": true,
+	"devices.forget": true,
 }
 
 func (state *controlState) traceWrite(req request) func() {
@@ -813,88 +748,18 @@ func (state *controlState) traceWrite(req request) func() {
 	}
 }
 
-func movedWhat(was, now store.NetworkSettings) string {
-	moved := []string{}
-	for _, item := range []struct {
-		name string
-		same bool
-	}{
-		{"stats_seconds", was.StatsSeconds == now.StatsSeconds},
-		{"pool", was.Pool == now.Pool},
-		{"brutal_mbit", was.BrutalMbit == now.BrutalMbit},
-		{"bbr_profile", was.BBRProfile == now.BBRProfile},
-		{"ipv6", was.IPv6 == now.IPv6},
-		{"socket_buffer", was.SocketBuffer == now.SocketBuffer},
-		{"max_streams", was.MaxStreams == now.MaxStreams},
-		{"stream_window", was.StreamWindow == now.StreamWindow},
-		{"max_stream_window", was.MaxStreamWindow == now.MaxStreamWindow},
-		{"conn_window", was.ConnWindow == now.ConnWindow},
-		{"max_conn_window", was.MaxConnWindow == now.MaxConnWindow},
-		{"idle_seconds", was.IdleSeconds == now.IdleSeconds},
-		{"keepalive_seconds", was.KeepAliveSeconds == now.KeepAliveSeconds},
-	} {
-		if !item.same {
-			moved = append(moved, item.name)
-		}
-	}
-	return strings.Join(moved, ", ")
-}
-
 func askNode(state *controlState, op string, body []byte, auth string) (any, error) {
 	answer := handleControl(state, request{Op: op, Body: body, Auth: auth})
 	if !answer.OK {
-		return nil, errors.New(answer.Error)
+		if answer.Code == "" && !clientOps[op] {
+			answer.Code = fault.Rejected
+		}
+		return nil, fault.New(answer.Code, answer.Error)
 	}
 	if len(answer.Body) == 0 {
 		return nil, nil
 	}
 	return json.RawMessage(answer.Body), nil
-}
-
-func (state *controlState) adminAfter(body []byte) (int, bool) {
-	var head struct {
-		ID int `json:"id"`
-	}
-	json.Unmarshal(body, &head)
-	var row netstate.Client
-	if head.ID > 0 {
-		if clients, err := state.data().Clients(); err == nil {
-			for _, c := range clients {
-				if c.ID == head.ID {
-					row = c
-					break
-				}
-			}
-		}
-	}
-	json.Unmarshal(body, &row)
-	return head.ID, row.Admin && row.Enable
-}
-
-func (state *controlState) lastAdmin(id int, stays bool) string {
-	clients, err := state.data().Clients()
-	if err != nil {
-		return ""
-	}
-
-	left := 0
-	touched := false
-	for _, c := range clients {
-		if c.ID == id {
-			touched = true
-			if stays {
-				left++
-			}
-			continue
-		}
-		if c.Admin && c.Enable {
-			left++
-		}
-	}
-	if !touched || left > 0 {
-		return ""
-	}
-	return "this is the only administrator left — the network would have nobody to manage it"
 }
 
 type request struct {
@@ -904,7 +769,12 @@ type request struct {
 }
 
 type response struct {
+	Code  fault.Code
 	OK    bool
 	Error string
 	Body  []byte
+}
+
+func rejected(err error) response {
+	return response{Code: fault.Of(err), Error: err.Error()}
 }

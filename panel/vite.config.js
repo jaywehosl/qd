@@ -2,6 +2,7 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import fs from 'node:fs';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 
 const outDir = path.resolve(__dirname, '../web/dist');
 const BACKEND_TARGET = process.env.QD_API || 'http://127.0.0.1:48120';
@@ -41,8 +42,23 @@ function esToolkitCompatEsmResolver() {
 
 const backend = { target: BACKEND_TARGET, changeOrigin: true, secure: false };
 
+function nodeInstaller() {
+  return {
+    name: 'qd-node-installer',
+    apply: 'build',
+    generateBundle() {
+      const source = fs.readFileSync(path.resolve(__dirname, '../install-node.sh'), 'utf8').replaceAll('\r\n', '\n');
+      this.emitFile({ type: 'asset', fileName: 'install-node.sh', source });
+      if (process.env.QD_BUNDLED_NODE) {
+        const binary = fs.readFileSync(process.env.QD_BUNDLED_NODE);
+        this.emitFile({ type: 'asset', fileName: 'qd-node.gz', source: gzipSync(binary) });
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [esToolkitCompatEsmResolver(), react()],
+  plugins: [esToolkitCompatEsmResolver(), react(), nodeInstaller()],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, 'src'),

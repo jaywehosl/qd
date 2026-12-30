@@ -10,10 +10,11 @@ const (
 )
 
 type Packet struct {
-	Data    []byte
-	Dir     Direction
-	PID     uint32
-	IfIndex uint32
+	Data       []byte
+	Dir        Direction
+	PID        uint32
+	IfIndex    uint32
+	SubIfIndex uint32
 }
 
 type Source interface {

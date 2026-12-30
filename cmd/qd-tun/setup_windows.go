@@ -102,6 +102,8 @@ func withSetup(routes http.Handler, db *clientstate.DB, tun *tunnel) http.Handle
 	mux.HandleFunc("/client/api/setup", s.state)
 	mux.HandleFunc("/client/api/setup/install", s.install)
 	mux.HandleFunc("/client/api/journal", saveJournal)
+	mux.HandleFunc("POST /client/api/pick/{kind}", pickFile)
+	mux.HandleFunc("POST /client/api/backup/save", saveBackup)
 	return mux
 }
 

@@ -13,78 +13,54 @@ import (
 	"github.com/jaywehosl/qd/internal/clientstate"
 	"github.com/jaywehosl/qd/internal/netstate"
 	"github.com/jaywehosl/qd/internal/qdcrypt"
+	"github.com/jaywehosl/qd/internal/store"
 )
 
-type groupRow struct {
-	ID            int    `json:"id"`
-	Tag           string `json:"tag"`
-	EntrypointIDs []int  `json:"entrypointIds"`
-	DeviceLimit   int    `json:"deviceLimit"`
-	AllowExit     bool   `json:"allowExit"`
-	AllowDev      bool   `json:"allowDev"`
-	AllowCore     bool   `json:"allowCore"`
-}
-
-func (a *API) groups() ([]groupRow, error) {
-	held := a.cache.get("groups", func() any {
-		body, err := a.fleet.Read("groups.list", nil)
+func (a *API) view() (*store.PanelView, error) {
+	type result struct {
+		view *store.PanelView
+		err  error
+	}
+	held := a.cache.get("view", func() any {
+		body, err := a.fleet.Read("panel.view", nil)
 		if err != nil {
-			return groupView{err: err}
+			return result{err: err}
 		}
-		var rows []groupRow
-		if err := json.Unmarshal(body, &rows); err != nil {
-			return groupView{err: err}
+		var view store.PanelView
+		if err := json.Unmarshal(body, &view); err != nil {
+			return result{err: err}
 		}
-		return groupView{rows: rows}
-	}).(groupView)
-	return held.rows, held.err
-}
-
-type groupView struct {
-	rows []groupRow
-	err  error
-}
-
-func (a *API) groupIDByTag() (map[string]int, error) {
-	rows, err := a.groups()
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]int, len(rows))
-	for _, g := range rows {
-		out[g.Tag] = g.ID
-	}
-	return out, nil
+		if view.EditBase == "" {
+			return result{err: fmt.Errorf("missing configuration revision")}
+		}
+		return result{view: &view}
+	}).(result)
+	return held.view, held.err
 }
 
 type clientView struct {
-	rows   []map[string]any
-	groups []string
-	err    error
+	rows          []map[string]any
+	groups        []string
+	sessionsKnown bool
+	err           error
 }
 
-func (a *API) readClients() ([]map[string]any, []string, error) {
-	view := a.cache.get("clients", func() any {
-		rows, groups, err := a.buildClients()
-		return clientView{rows: rows, groups: groups, err: err}
-	}).(clientView)
-	return view.rows, view.groups, view.err
+func (a *API) readClients() clientView {
+	return a.cache.get("clients", a.buildClients).(clientView)
 }
 
-func (a *API) buildClients() ([]map[string]any, []string, error) {
-	body, err := a.fleet.Read("clients.list", nil)
+func (a *API) buildClients() any {
+	view, err := a.view()
 	if err != nil {
-		return nil, nil, err
+		return clientView{err: err}
 	}
-
-	var rows []map[string]any
-	if err := json.Unmarshal(body, &rows); err != nil {
-		return nil, nil, err
-	}
-
-	groups, err := a.groups()
-	if err != nil {
-		return nil, nil, err
+	groups := view.Groups
+	blocks := make(map[int]map[string]bool)
+	for _, b := range view.Blocked {
+		if blocks[b.Client] == nil {
+			blocks[b.Client] = map[string]bool{}
+		}
+		blocks[b.Client][b.Fingerprint] = true
 	}
 	names := make(map[int]string, len(groups))
 	reach := make(map[int][]int, len(groups))
@@ -95,51 +71,42 @@ func (a *API) buildClients() ([]map[string]any, []string, error) {
 		tags = append(tags, g.Tag)
 	}
 
-	where := a.entrypointAddresses()
+	where := entrypointAddresses(view)
 	key := hex.EncodeToString(a.fleet.key[:])
 	live := a.sessions()
 	kept := a.stored()
 
-	for _, row := range rows {
-		id, _ := row["groupId"].(float64)
-		group := int(id)
-
-		row["group"] = names[group]
-		delete(row, "groupId")
-
-		uuid, _ := row["uuid"].(string)
-
-		entries := reach[group]
+	rows := make([]map[string]any, 0, len(view.Clients))
+	for _, c := range view.Clients {
+		row := map[string]any{
+			"id": c.ID, "uid": c.UID, "editBase": view.EditBase, "tag": c.Tag, "uuid": c.UUID,
+			"group": names[c.GroupID], "enable": c.Enable, "expiryAt": c.ExpiryAt, "comment": c.Comment,
+			"admin": c.Admin, "deviceLimit": c.DeviceLimit, "allowExit": c.AllowExit, "createdAt": c.CreatedAt,
+		}
+		rows = append(rows, row)
+		entries := reach[c.GroupID]
 		if entries == nil {
 			entries = []int{}
 		}
 		row["entrypointIds"] = entries
 
 		row["uri"] = ""
-		if uuid != "" {
+		if c.UUID != "" {
 			reachable := []clientstate.Endpoint{}
-			nodeEndpoint := map[int]string{}
 			for _, entry := range entries {
-				at, known := where[entry]
-				if !known {
-					continue
-				}
-				reachable = append(reachable, at.Endpoint)
-				if _, held := nodeEndpoint[at.node]; !held {
-					nodeEndpoint[at.node] = at.Endpoint.String()
+				if at, known := where[entry]; known {
+					reachable = append(reachable, at)
 				}
 			}
-
 			if len(reachable) > 0 {
-				tag, _ := row["tag"].(string)
 				row["uri"] = clientstate.Link{
-					Key: uuid, Label: tag, NetworkKey: key, Endpoints: reachable,
+					Key: c.UUID, Label: c.Tag, NetworkKey: key, Endpoints: reachable,
 				}.String()
 			}
 		}
 
-		seen := live[qdcrypt.SessionID(uuid)]
-		saved := kept[int(numberOf(row["id"]))]
+		seen := live[qdcrypt.SessionID(c.UUID)]
+		saved := kept[c.UID]
 
 		up := saved.Traffic.Up
 		down := saved.Traffic.Down
@@ -153,7 +120,11 @@ func (a *API) buildClients() ([]map[string]any, []string, error) {
 			}
 		}
 
-		row["traffic"] = map[string]any{"up": up, "down": down, "lastOnline": lastOnline}
+		if kept != nil {
+			row["traffic"] = map[string]any{"up": up, "down": down, "lastOnline": lastOnline}
+		} else {
+			row["traffic"] = nil
+		}
 
 		perNode := map[string]map[string]uint64{}
 		for id, t := range saved.ByNode {
@@ -190,7 +161,13 @@ func (a *API) buildClients() ([]map[string]any, []string, error) {
 		row["exits"] = saved.Exits
 
 		devices := make([]deviceRow, 0, len(saved.Devices))
+		blocked := blocks[c.ID]
 		for _, d := range saved.Devices {
+			d.Blocked = blocked[d.Fingerprint]
+			delete(blocked, d.Fingerprint)
+			if !d.Blocked && d.FirstSeen == 0 && d.LastSeen == 0 {
+				continue
+			}
 			for _, a := range addresses {
 				if a.Fingerprint == d.Fingerprint {
 					d.IP = a.IP
@@ -199,12 +176,15 @@ func (a *API) buildClients() ([]map[string]any, []string, error) {
 			}
 			devices = append(devices, d)
 		}
+		for fingerprint := range blocked {
+			devices = append(devices, deviceRow{Fingerprint: fingerprint, Blocked: true})
+		}
 		row["devices"] = devices
 		if len(addresses) > 0 && numberOf(row["lastConnect"]) == 0 {
 			row["lastConnect"] = addresses[0].LastSeen
 		}
 	}
-	return rows, tags, nil
+	return clientView{rows: rows, groups: tags, sessionsKnown: live != nil}
 }
 
 type sessionStat struct {
@@ -296,8 +276,8 @@ type deviceRow struct {
 	Down        uint64 `json:"down"`
 }
 
-func (a *API) stored() map[int]keptStats {
-	return a.cache.get("stats", a.askStored).(map[int]keptStats)
+func (a *API) stored() map[string]keptStats {
+	return a.cache.get("stats", a.askStored).(map[string]keptStats)
 }
 
 type carriedTotals struct {
@@ -307,25 +287,22 @@ type carriedTotals struct {
 }
 
 func (a *API) askStored() any {
-	out := map[int]keptStats{}
-
 	type totals struct {
 		Up   uint64 `json:"up"`
 		Down uint64 `json:"down"`
 		At   int64  `json:"at"`
 	}
 	type stats struct {
-		Traffic   map[string]totals      `json:"traffic"`
-		Mine      map[string]totals      `json:"mine"`
-		Addresses map[string][]address   `json:"addresses"`
-		Devices   map[string][]deviceRow `json:"devices"`
-		Exits     map[string][]exitRow   `json:"exits"`
+		Identities map[string]string      `json:"identities"`
+		Traffic    map[string]totals      `json:"traffic"`
+		Mine       map[string]totals      `json:"mine"`
+		Addresses  map[string][]address   `json:"addresses"`
+		Devices    map[string][]deviceRow `json:"devices"`
+		Exits      map[string][]exitRow   `json:"exits"`
 	}
 
 	answers := map[int]stats{}
-	nodeOf := map[int]bool{}
-	for id, body := range a.fleet.Gather("clients.stats", nil) {
-		nodeOf[id] = true
+	for id, body := range a.fleet.gatherStats("clients.stats") {
 		var answer stats
 		if json.Unmarshal(body, &answer) != nil {
 			continue
@@ -333,9 +310,10 @@ func (a *API) askStored() any {
 		answers[id] = answer
 	}
 	if len(answers) == 0 {
-		return out
+		return map[string]keptStats(nil)
 	}
 
+	out := map[string]keptStats{}
 	shares := false
 	for _, answer := range answers {
 		if len(answer.Mine) > 0 {
@@ -353,8 +331,8 @@ func (a *API) askStored() any {
 		}
 
 		for id, t := range counted {
-			n, err := strconv.Atoi(id)
-			if err != nil {
+			n := answer.Identities[id]
+			if n == "" {
 				continue
 			}
 			row := out[n]
@@ -377,8 +355,8 @@ func (a *API) askStored() any {
 		}
 
 		for id, seen := range answer.Addresses {
-			n, err := strconv.Atoi(id)
-			if err != nil {
+			n := answer.Identities[id]
+			if n == "" {
 				continue
 			}
 			row := out[n]
@@ -387,8 +365,8 @@ func (a *API) askStored() any {
 		}
 
 		for id, seen := range answer.Devices {
-			n, err := strconv.Atoi(id)
-			if err != nil {
+			n := answer.Identities[id]
+			if n == "" {
 				continue
 			}
 			row := out[n]
@@ -397,8 +375,8 @@ func (a *API) askStored() any {
 		}
 
 		for id, seen := range answer.Exits {
-			n, err := strconv.Atoi(id)
-			if err != nil {
+			n := answer.Identities[id]
+			if n == "" {
 				continue
 			}
 			row := out[n]
@@ -408,11 +386,11 @@ func (a *API) askStored() any {
 	}
 
 	if !shares && len(answers) > 1 {
-		best := map[int]totals{}
+		best := map[string]totals{}
 		for _, answer := range answers {
 			for id, t := range answer.Traffic {
-				n, err := strconv.Atoi(id)
-				if err != nil {
+				n := answer.Identities[id]
+				if n == "" {
 					continue
 				}
 				if held, seen := best[n]; !seen || t.Up+t.Down > held.Up+held.Down {
@@ -468,12 +446,15 @@ func (a *API) sessions() map[uint32]sessionStat {
 }
 
 func (a *API) askSessions() any {
-	out := map[uint32]sessionStat{}
+	var out map[uint32]sessionStat
 
-	for id, body := range a.fleet.Gather("sessions", nil) {
+	for id, body := range a.fleet.gatherStats("sessions") {
 		var rows []sessionStat
 		if json.Unmarshal(body, &rows) != nil {
 			continue
+		}
+		if out == nil {
+			out = make(map[uint32]sessionStat, len(rows))
 		}
 		for _, row := range rows {
 			total := out[row.Session]
@@ -511,72 +492,43 @@ func (a *API) askSessions() any {
 	return out
 }
 
-type entryAt struct {
-	clientstate.Endpoint
-	node int
-}
-
-func (a *API) entrypointAddresses() map[int]entryAt {
-	body, err := a.fleet.Read("entrypoints.list", nil)
-	if err != nil {
-		return nil
-	}
-	var rows []struct {
-		ID     int  `json:"id"`
-		NodeID int  `json:"nodeId"`
-		Port   int  `json:"port"`
-		Enable bool `json:"enable"`
-	}
-	if err := json.Unmarshal(body, &rows); err != nil {
-		return nil
-	}
-
+func entrypointAddresses(view *store.PanelView) map[int]clientstate.Endpoint {
 	hosts := map[int]string{}
-	for _, n := range a.fleet.Nodes() {
-		if !n.Enable || n.Address == "" || n.Role == string(netstate.RoleEgress) {
+	for _, n := range view.Nodes {
+		if !n.Enable || n.Address == "" || n.Role == netstate.RoleEgress {
 			continue
 		}
 		hosts[n.ID] = n.Address
 	}
 
-	out := make(map[int]entryAt, len(rows))
-	for _, e := range rows {
+	out := make(map[int]clientstate.Endpoint, len(view.Entrypoints))
+	for _, e := range view.Entrypoints {
 		if !e.Enable {
 			continue
 		}
 		if host, known := hosts[e.NodeID]; known {
-			out[e.ID] = entryAt{Endpoint: clientstate.Endpoint{Address: host, Port: e.Port}, node: e.NodeID}
+			out[e.ID] = clientstate.Endpoint{Address: host, Port: e.Port}
 		}
 	}
 	return out
 }
 
 func (a *API) groupsList(w http.ResponseWriter, r *http.Request) {
-	groups, err := a.groups()
+	view, err := a.view()
 	if err != nil {
 		sendFail(w, err)
 		return
 	}
-
-	body, err := a.fleet.Read("clients.list", nil)
-	if err != nil {
-		sendFail(w, err)
-		return
-	}
-	var clients []struct {
-		GroupID int `json:"groupId"`
-	}
-	json.Unmarshal(body, &clients)
-
+	groups := view.Groups
 	counts := map[int]int{}
-	for _, c := range clients {
+	for _, c := range view.Clients {
 		counts[c.GroupID]++
 	}
 
 	out := make([]map[string]any, 0, len(groups))
 	for _, g := range groups {
 		out = append(out, map[string]any{
-			"id": g.ID, "tag": g.Tag, "clientCount": counts[g.ID],
+			"id": g.ID, "uid": g.UID, "editBase": view.EditBase, "tag": g.Tag, "clientCount": counts[g.ID],
 			"entrypointIds": g.EntrypointIDs, "deviceLimit": g.DeviceLimit,
 			"allowExit": g.AllowExit, "allowDev": g.AllowDev, "allowCore": g.AllowCore,
 		})
@@ -585,12 +537,12 @@ func (a *API) groupsList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) clientsList(w http.ResponseWriter, r *http.Request) {
-	rows, _, err := a.readClients()
-	if err != nil {
-		sendFail(w, err)
+	view := a.readClients()
+	if view.err != nil {
+		sendFail(w, view.err)
 		return
 	}
-	sendOK(w, rows)
+	sendOK(w, view.rows)
 }
 
 func standing(row map[string]any, now, soon int64) string {
@@ -611,16 +563,17 @@ func online(row map[string]any) bool {
 }
 
 func (a *API) clientsPaged(w http.ResponseWriter, r *http.Request) {
-	rows, groups, err := a.readClients()
-	if err != nil {
-		sendFail(w, err)
+	view := a.readClients()
+	if view.err != nil {
+		sendFail(w, view.err)
 		return
 	}
+	rows := view.rows
 	query := r.URL.Query()
 	now := time.Now().UnixMilli()
 	soon := now + a.expiryWarning()
 
-	summary := map[string]any{"total": len(rows)}
+	summary := map[string]any{"total": len(rows), "sessionsKnown": view.sessionsKnown}
 	lists := map[string][]string{"online": {}, "expired": {}, "expiring": {}, "disabled": {}}
 	active := 0
 	for _, row := range rows {
@@ -675,6 +628,10 @@ func (a *API) clientsPaged(w http.ResponseWriter, r *http.Request) {
 	sortClients(kept, query.Get("sort"), query.Get("order") == "descend")
 
 	page := max(atoiOr(query.Get("page"), 1), 1)
+	var editBase string
+	if len(rows) > 0 {
+		editBase = textOf(rows[0]["editBase"])
+	}
 	size := atoiOr(query.Get("pageSize"), 50)
 	if size < 1 {
 		size = 50
@@ -683,12 +640,13 @@ func (a *API) clientsPaged(w http.ResponseWriter, r *http.Request) {
 	to := min(from+size, len(kept))
 
 	sendOK(w, map[string]any{
+		"editBase": editBase,
 		"items":    kept[from:to],
 		"total":    len(rows),
 		"filtered": len(kept),
 		"page":     page,
 		"pageSize": size,
-		"groups":   groups,
+		"groups":   view.groups,
 		"summary":  summary,
 	})
 }
@@ -759,20 +717,6 @@ func (a *API) clientUpdate(w http.ResponseWriter, r *http.Request) {
 	a.writeClient(w, r, id)
 }
 
-func (a *API) clientDelete(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.Atoi(lastPathSegment(r.URL.Path))
-	if err != nil || id <= 0 {
-		sendFail(w, fmt.Errorf("no client id in %q", r.URL.Path))
-		return
-	}
-	results, err := a.write("clients.delete", map[string]int{"id": id})
-	if err != nil {
-		sendFailWith(w, err, results)
-		return
-	}
-	sendOK(w, map[string]any{"nodes": results})
-}
-
 func (a *API) writeClient(w http.ResponseWriter, r *http.Request, id int) {
 	body := map[string]any{}
 	if err := bindBody(r, &body); err != nil {
@@ -782,29 +726,9 @@ func (a *API) writeClient(w http.ResponseWriter, r *http.Request, id int) {
 	delete(body, "id")
 	if id != 0 {
 		body["id"] = id
-	} else if textOf(body["uuid"]) == "" {
-		body["uuid"] = newUUID()
 	}
 
-	if tag, ok := body["group"].(string); ok {
-		delete(body, "group")
-		body["groupId"] = 0
-		if tag != "" {
-			ids, err := a.groupIDByTag()
-			if err != nil {
-				sendFail(w, err)
-				return
-			}
-			groupID, known := ids[tag]
-			if !known {
-				sendFail(w, fmt.Errorf("no group %q", tag))
-				return
-			}
-			body["groupId"] = groupID
-		}
-	}
-
-	results, err := a.write("clients.save", body)
+	results, err := a.write(r, "clients.save", body)
 	if err != nil {
 		sendFailWith(w, err, results)
 		return

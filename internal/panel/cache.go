@@ -6,9 +6,11 @@ import (
 )
 
 type cache struct {
-	mu       sync.Mutex
-	held     map[string]entry
-	inFlight map[string]*sync.WaitGroup
+	signature  string
+	generation uint64
+	mu         sync.Mutex
+	held       map[string]entry
+	inFlight   map[string]*sync.WaitGroup
 }
 
 type entry struct {
@@ -38,22 +40,42 @@ func (c *cache) get(key string, produce func() any) any {
 		wg := &sync.WaitGroup{}
 		wg.Add(1)
 		c.inFlight[key] = wg
+		at := c.generation
 		c.mu.Unlock()
 
 		value := produce()
 
 		c.mu.Lock()
-		c.held[key] = entry{value: value, at: time.Now()}
+		current := c.generation == at
+		if current {
+			c.held[key] = entry{value: value, at: time.Now()}
+		}
 		delete(c.inFlight, key)
 		c.mu.Unlock()
 		wg.Done()
 
-		return value
+		if current {
+			return value
+		}
 	}
 }
 
 func (c *cache) forget() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.invalidate()
+}
+
+func (c *cache) observe(signature string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.signature != signature {
+		c.signature = signature
+		c.invalidate()
+	}
+}
+
+func (c *cache) invalidate() {
 	c.held = map[string]entry{}
+	c.generation++
 }

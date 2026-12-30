@@ -1,11 +1,11 @@
 package qdmobile
 
 import (
-	"context"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/jaywehosl/qd/internal/clientrun"
 	"github.com/jaywehosl/qd/internal/pace"
 	"github.com/jaywehosl/qd/internal/roads"
 )
@@ -20,85 +20,96 @@ const (
 var (
 	relinking atomic.Bool
 	again     atomic.Bool
-	orphaned  atomic.Bool
 )
 
 func (c *Client) NetworkChanged(tag string) {
-	if tag == "" {
+	c.setNetwork(tag, false)
+}
+
+func (c *Client) NetworkUpdated(tag string) {
+	c.setNetwork(tag, true)
+}
+
+func (c *Client) setNetwork(tag string, update bool) {
+	c.mu.Lock()
+	same := tag == c.netTag
+	if tag == "" || (update && !same) || (!update && same) {
+		c.mu.Unlock()
 		return
 	}
-
-	c.mu.Lock()
-	first := c.netTag == ""
-	same := c.netTag == tag
 	c.netTag = tag
-	running := c.running
-	under := c.pathTag
+	check := c.nextCheckLocked()
+	dns := c.dns
 	c.mu.Unlock()
 
-	say("net: tag=%s same=%v first=%v running=%v", tag, same, first, running)
-
-	if same {
-		return
-	}
+	say("net: tag=%s linkUpdate=%v running=%v", tag, update, check != nil)
 	roads.Forget()
-	if !running && c.wanted.Load() {
+	if dns != nil {
+		dns.Flush()
+	}
+	if check != nil {
+		go c.follow(check)
+	} else if c.wanted.Load() {
 		select {
 		case nudge <- struct{}{}:
 		default:
 		}
-		return
 	}
-	if first || !running {
-		return
-	}
-	if tag == under {
-		say("net: the system is back on the network the tunnel never left")
-		return
-	}
-
-	go c.follow(tag)
 }
 
-func (c *Client) follow(tag string) {
-	c.mu.Lock()
-	live := c.live
-	c.mu.Unlock()
-	stays := live != nil && live.CanMigrate() && live.Reaches(context.Background())
-	if !orphaned.Swap(false) && stays && c.pathAnswersIn(context.Background(), glanceWait) {
+func (c *Client) follow(check *pathCheck) {
+	if !check.wait(settle) {
+		return
+	}
+	live, ctx := check.live, check.ctx
+	answers := func() bool {
+		return ctx.Err() == nil && clientrun.PathAnswers(ctx, live, glanceWait, say)
+	}
+	if check.tag == check.under {
+		if answers() {
+			if ctx.Err() == nil {
+				live.Reseek()
+			}
+			return
+		}
+	} else if check.under != "" && live.CanMigrate() && live.Reaches(ctx) && answers() {
 		say("net: the path in use still answers, staying on it")
 		for waited := time.Duration(0); waited < lingerFor; waited += lingerStep {
-			time.Sleep(lingerStep)
-
-			c.mu.Lock()
-			wanted := c.running && c.netTag == tag && c.pathTag != tag
-			c.mu.Unlock()
-			if !wanted {
+			if !check.wait(lingerStep) {
 				return
 			}
-			if !c.pathAnswersIn(context.Background(), glanceWait) {
+			if !answers() {
 				break
 			}
 		}
-		say("net: moving the tunnel over to %s", tag)
 	}
-	c.migrate(context.Background())
+	c.move(check)
 }
 
 func (c *Client) NetworkLost(id string) {
+	if id == "" {
+		return
+	}
 	c.mu.Lock()
-	under, best, running := c.pathTag, c.netTag, c.running
+	best := strings.HasSuffix(c.netTag, ":"+id)
+	under := strings.HasSuffix(c.pathTag, ":"+id)
+	if !best && !under {
+		c.mu.Unlock()
+		return
+	}
+	if best {
+		c.netTag = ""
+	}
+	if under {
+		c.pathTag = ""
+	}
+	check := c.nextCheckLocked()
 	c.mu.Unlock()
-
-	if !running || !strings.HasSuffix(under, ":"+id) {
-		return
+	roads.Forget()
+	say("net: lost %s best=%v under=%v", id, best, under)
+	if check != nil && check.tag != "" {
+		go c.move(check)
 	}
-	say("net: the network under the tunnel is gone")
-	if best == under {
-		orphaned.Store(true)
-		return
-	}
-	go c.migrate(context.Background())
 }
 
 func (c *Client) relink() {

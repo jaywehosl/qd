@@ -79,6 +79,18 @@ func (c *Conn) Reaches(ctx context.Context) error {
 }
 
 func (c *Conn) Migrate(ctx context.Context, laddr *net.UDPAddr) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.qc.Context().Err() != nil {
+		return net.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.qc.Context(), cancel)
+	defer stop()
+	defer cancel()
 	if err := c.Reaches(ctx); err != nil {
 		return err
 	}
@@ -97,21 +109,26 @@ func (c *Conn) Migrate(ctx context.Context, laddr *net.UDPAddr) error {
 		return err
 	}
 	if err := path.Probe(ctx); err != nil {
-		path.Close()
-		c.park(newTr, pc)
+		c.retire(transportSocket{newTr, pc})
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		c.retire(transportSocket{newTr, pc})
 		return err
 	}
 	if err := path.Switch(); err != nil {
-		path.Close()
-		c.park(newTr, pc)
+		c.retire(transportSocket{newTr, pc})
 		return err
 	}
 
-	c.mu.Lock()
 	c.prev = append(c.prev, transportSocket{tr: c.tr, pc: c.pc})
 	c.tr, c.pc = newTr, pc
-	c.mu.Unlock()
-
+	if len(c.prev) > pathKeep {
+		old := c.prev[0]
+		c.prev[0] = transportSocket{}
+		c.prev = c.prev[1:]
+		c.retire(old)
+	}
 	return nil
 }
 
@@ -121,7 +138,7 @@ func (c *Conn) Close() error {
 	tr := c.tr
 	pc := c.pc
 	prev := c.prev
-	c.prev = nil
+	c.tr, c.pc, c.prev = nil, nil, nil
 	c.mu.Unlock()
 	if tr != nil {
 		tr.Close()
@@ -380,25 +397,13 @@ func ensureALPN(t *tls.Config) *tls.Config {
 	return t
 }
 
-func (c *Conn) park(tr *quic.Transport, pc *net.UDPConn) {
-	c.mu.Lock()
-	c.prev = append(c.prev, transportSocket{tr: tr, pc: pc})
-
-	stale := []transportSocket{}
-	if over := len(c.prev) - pathKeep; over > 0 {
-		stale = append(stale, c.prev[:over]...)
-		c.prev = append([]transportSocket{}, c.prev[over:]...)
+func (c *Conn) retire(old transportSocket) {
+	if !c.qc.RetireTransport(old.tr) {
+		c.prev = append(c.prev, old)
+		return
 	}
-	c.mu.Unlock()
-
-	for _, one := range stale {
-		if one.tr != nil {
-			one.tr.Close()
-		}
-		if one.pc != nil {
-			one.pc.Close()
-		}
-	}
+	old.tr.Close()
+	old.pc.Close()
 }
 
 const pathKeep = 6

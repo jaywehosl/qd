@@ -1,12 +1,10 @@
 package clientapi
 
 import (
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jaywehosl/qd/internal/clientstate"
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/qdcrypt"
 	"github.com/jaywehosl/qd/internal/steerlist"
 	"github.com/jaywehosl/qd/internal/update"
@@ -25,10 +24,11 @@ type API struct {
 	platform Platform
 	adblock  *Adblock
 
-	OnImport func()
-	Raise    func() error
-	Lower    func() error
+	OnSubscriptionChanged func()
+	Raise                 func() error
+	Lower                 func() error
 
+	subMu  sync.Mutex
 	mu     sync.Mutex
 	netKey *qdcrypt.Key
 	peers  []string
@@ -46,7 +46,6 @@ type API struct {
 	updatedFrom string
 	updatedAt   time.Time
 
-	failed atomic.Value
 	misses atomic.Int32
 }
 
@@ -87,6 +86,17 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/client/api/relays/remove", a.removeRelay)
 	mux.HandleFunc("/client/api/relays/probe", a.probeRelays)
 	mux.HandleFunc("/client/api/about", a.about)
+	if reporter, supported := a.platform.(interfaceReporter); supported {
+		mux.HandleFunc("GET /client/api/diagnostics/interfaces", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			data, err := reporter.InterfaceReport()
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			ok(w, data)
+		})
+	}
 	mux.HandleFunc("/client/api/update", a.updateState)
 	mux.HandleFunc("/client/api/update/postpone", a.postponeUpdate)
 	mux.HandleFunc("/client/api/reset", a.reset)
@@ -188,9 +198,11 @@ func (a *API) importLink(w http.ResponseWriter, r *http.Request) {
 	a.state(w, r)
 }
 
-var ErrSubscribed = errors.New("a subscription is already in use: reset the client before adding another one")
+var ErrSubscribed = clientstate.ErrSubscribed
 
 func (a *API) Import(uri string) error {
+	a.subMu.Lock()
+	defer a.subMu.Unlock()
 	if held, err := a.db.Subscription(); err != nil {
 		return err
 	} else if held.Imported {
@@ -198,36 +210,22 @@ func (a *API) Import(uri string) error {
 	}
 	link, err := clientstate.ParseLink(uri)
 	if err != nil {
+		return fault.Wrap(fault.InvalidLink, err)
+	}
+
+	key, err := a.db.ImportLink(link, false)
+	if err != nil {
 		return err
 	}
-
-	nodes := make([]clientstate.Node, 0, len(link.Endpoints))
-	for i, e := range link.Endpoints {
-		nodes = append(nodes, clientstate.Node{
-			ID: i + 1, Name: net.JoinHostPort(e.Address, strconv.Itoa(e.Port)), Role: "ingress",
-			Address: e.Address, Port: e.Port, LatencyMs: -1,
-		})
+	if key != nil {
+		a.mu.Lock()
+		a.netKey = key
+		a.mu.Unlock()
+		a.platform.SetKey(key)
 	}
 
-	sub := clientstate.Subscription{
-		URI: link.String(), Key: link.Key, Label: link.Label,
-		Tag: link.Label, CreatedAt: time.Now().UnixMilli(),
-	}
-	if err := a.db.SaveSubscription(sub); err != nil {
-		return err
-	}
-	if err := a.db.ReplaceNodes(nodes); err != nil {
-		return err
-	}
-
-	if link.NetworkKey != "" {
-		if err := a.adoptNetworkKey(link.NetworkKey); err != nil {
-			return err
-		}
-	}
-
-	if a.OnImport != nil {
-		a.OnImport()
+	if a.OnSubscriptionChanged != nil {
+		a.OnSubscriptionChanged()
 	}
 	a.platform.RulesChanged()
 
@@ -236,31 +234,7 @@ func (a *API) Import(uri string) error {
 }
 
 func (a *API) check(verb string) (int, error) {
-	sub, err := a.db.Subscription()
-	if err != nil {
-		return 0, err
-	}
-	if !sub.Imported {
-		return 0, fmt.Errorf("nothing imported yet")
-	}
-
-	now := time.Now().UnixMilli()
-	reached, err := a.take()
-	if err != nil {
-		return 0, err
-	}
-	if reached == 0 {
-		a.db.Notify("warning",
-			"Couldn't reach any server to update the subscription. Nothing was changed.", now)
-		return 0, fmt.Errorf("no entrypoint answered")
-	}
-
-	a.db.SetLastRefresh(now)
-
-	nodes, _ := a.db.Nodes()
-	a.db.Notify("info",
-		fmt.Sprintf("Subscription %s: %d of %d servers reachable.", verb, reached, len(nodes)), now)
-	return reached, nil
+	return a.probe(true, verb)
 }
 
 func (a *API) Refresh() (int, error) { return a.check("updated") }
@@ -280,7 +254,7 @@ func (a *API) KeepFresh(stop <-chan struct{}) {
 		case <-time.After(wait):
 		}
 
-		if sub, err := a.db.Subscription(); err != nil || !sub.Imported {
+		if sub, err := a.db.Subscription(); err != nil || !sub.Imported || sub.RefreshNodes == "[]" {
 			missed = 0
 			continue
 		}
@@ -356,20 +330,6 @@ func (a *API) adoptNetworkDefaults(answer Standing) {
 	}
 	a.adoptExit(answer)
 	a.adoptRefresh(answer)
-	a.adoptEntrypoints(answer)
-	a.adoptPeers(answer)
-	a.adoptAdmin(answer)
-}
-
-func (a *API) adoptAdmin(answer Standing) {
-	if !answer.Known {
-		return
-	}
-	sub, err := a.db.Subscription()
-	if err != nil || !sub.Imported || sub.Admin == answer.Admin {
-		return
-	}
-	a.db.SetAdmin(answer.Admin)
 }
 
 func (a *API) adoptPeers(answer Standing) {
@@ -398,14 +358,20 @@ func (a *API) Peers() []string {
 	return strings.Split(text, ",")
 }
 
-func (a *API) adoptEntrypoints(answer Standing) {
-	if !answer.Known || !answer.Enable || len(answer.Entrypoints) == 0 {
-		return
+func (a *API) adoptEntrypoints(sub clientstate.Subscription, answer Standing, contacts []clientstate.Node, retired map[string]bool) error {
+	if !answer.Known || !answer.Enable || answer.Expired {
+		return nil
+	}
+	if answer.Entrypoints == nil || answer.Carried && len(answer.Entrypoints) == 0 {
+		return fault.New(fault.InvalidRoutes, "missing or inconsistent entrypoints in subscription")
 	}
 
 	held, err := a.db.Nodes()
 	if err != nil {
-		return
+		return err
+	}
+	if len(answer.Entrypoints) == 0 {
+		return a.db.SaveRoutes(sub, answer.Revision, nil, contacts)
 	}
 	known := make(map[string]clientstate.Node, len(held))
 	for _, n := range held {
@@ -415,14 +381,17 @@ func (a *API) adoptEntrypoints(answer Standing) {
 	fresh := make([]clientstate.Node, 0, len(answer.Entrypoints))
 	same := len(held) == len(answer.Entrypoints)
 	for i, e := range answer.Entrypoints {
-		if e.Address == "" || e.Port <= 0 {
-			continue
+		if e.Address == "" || e.Port <= 0 || e.Port > 65535 {
+			return fault.New(fault.InvalidRoutes, "invalid entrypoint in subscription")
 		}
 		node := clientstate.Node{
 			ID: i + 1, Name: strings.TrimSpace(e.Name), Role: "ingress",
 			Address: e.Address, Port: e.Port, LatencyMs: -1,
 		}
 		where := node.Endpoint()
+		if retired[where] {
+			return fault.New(fault.InvalidRoutes, "subscription includes a retired node")
+		}
 		if node.Name == "" {
 			node.Name = where
 		}
@@ -436,16 +405,19 @@ func (a *API) adoptEntrypoints(answer Standing) {
 		}
 		fresh = append(fresh, node)
 	}
-	if len(fresh) == 0 || same {
-		return
+	if same && sub.Revision == answer.Revision && sub.RefreshNodes == "" {
+		return nil
 	}
 
-	if err := a.db.ReplaceNodes(fresh); err != nil {
-		return
+	if err := a.db.SaveRoutes(sub, answer.Revision, fresh, nil); err != nil {
+		return err
 	}
-	a.db.Notify("info",
-		fmt.Sprintf("The list of servers changed. %d available now.", len(fresh)),
-		time.Now().UnixMilli())
+	if !same {
+		a.db.Notify("info",
+			fmt.Sprintf("The list of servers changed. %d available now.", len(fresh)),
+			time.Now().UnixMilli())
+	}
+	return nil
 }
 
 func (a *API) adoptRefresh(answer Standing) {
@@ -487,9 +459,7 @@ func (a *API) adoptExit(answer Standing) {
 			settings.Egress = false
 			a.db.SaveSettings(settings)
 			a.platform.SetExit(false)
-			a.db.Notify("warning",
-				"Your subscription no longer includes the exit server.",
-				time.Now().UnixMilli())
+			a.db.Notify("warning", string(fault.NoExit), time.Now().UnixMilli())
 		}
 	}
 }
@@ -512,32 +482,6 @@ func (a *API) Key() *qdcrypt.Key {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.netKey
-}
-
-func (a *API) adoptNetworkKey(text string) error {
-	raw, err := hex.DecodeString(text)
-	if err != nil || len(raw) != qdcrypt.KeySize {
-		return fmt.Errorf("the link carries a malformed network key")
-	}
-
-	var k qdcrypt.Key
-	copy(k[:], raw)
-
-	settings, err := a.db.Settings()
-	if err != nil {
-		return err
-	}
-	settings.NetworkKey = text
-	if err := a.db.SaveSettings(settings); err != nil {
-		return err
-	}
-
-	a.mu.Lock()
-	a.netKey = &k
-	a.mu.Unlock()
-
-	a.platform.SetKey(&k)
-	return nil
 }
 
 func (a *API) connect(w http.ResponseWriter, r *http.Request) {
@@ -571,10 +515,10 @@ func (a *API) bringUp(loud bool) error {
 		return err
 	}
 	if !sub.Imported {
-		return fmt.Errorf("nothing imported yet")
+		return fault.New(fault.Subscription, "nothing imported yet")
 	}
 
-	if sub.Admin && len(a.Peers()) == 0 {
+	if sub.RefreshNodes != "" || sub.Admin && len(a.Peers()) == 0 {
 		if _, err := a.take(); err != nil {
 			return err
 		}
@@ -586,8 +530,8 @@ func (a *API) bringUp(loud bool) error {
 	}
 	lane := Entrypoints(nodes)
 	if len(lane) == 0 {
-		a.db.Notify("warning", "There's no server to connect to on this network.", time.Now().UnixMilli())
-		return fmt.Errorf("no entrypoint to dial")
+		a.db.Notify("warning", string(fault.NoEntry), time.Now().UnixMilli())
+		return fault.New(fault.NoEntry, "no entrypoint to dial")
 	}
 
 	if settings, err := a.db.Settings(); err == nil {
@@ -595,14 +539,16 @@ func (a *API) bringUp(loud bool) error {
 	}
 
 	if err := a.platform.Start(lane, qdcrypt.SessionID(sub.Key)); err != nil {
-		if prev, _ := a.failed.Load().(string); loud && prev != err.Error() && !errors.Is(err, ErrStopped) {
-			a.failed.Store(err.Error())
-			a.db.Notify("warning", "Couldn't connect: "+err.Error(), time.Now().UnixMilli())
+		if errors.Is(err, ErrStopped) {
+			return err
 		}
-		return err
+		code := fault.Connection(err)
+		if loud {
+			a.db.Notify("warning", string(code), time.Now().UnixMilli())
+		}
+		return fault.Fallback(err, code)
 	}
 
-	a.failed.Store("")
 	a.misses.Store(0)
 	a.db.ClearSelection()
 	won := a.platform.ServerName()
@@ -679,10 +625,8 @@ func (a *API) SetEgress(on bool) error {
 		return err
 	}
 	if on && !sub.AllowExit {
-		a.db.Notify("warning",
-			"The exit server isn't included in your subscription.",
-			time.Now().UnixMilli())
-		return fmt.Errorf("this subscription does not allow exit nodes")
+		a.db.Notify("warning", string(fault.NoExit), time.Now().UnixMilli())
+		return fault.New(fault.NoExit, "this subscription does not allow exit nodes")
 	}
 
 	settings.Egress = on
@@ -869,6 +813,8 @@ func (a *API) SaveSettingsJSON(raw string) error {
 }
 
 func (a *API) Reset(subscription bool) error {
+	a.subMu.Lock()
+	defer a.subMu.Unlock()
 	held, _ := a.db.Settings()
 
 	if err := a.db.ResetSettings(); err != nil {
@@ -908,6 +854,9 @@ func (a *API) Reset(subscription bool) error {
 	a.offer, a.upFailed, a.upErr = nil, "", ""
 	a.upMu.Unlock()
 	a.platform.SetKey(nil)
+	if a.OnSubscriptionChanged != nil {
+		a.OnSubscriptionChanged()
+	}
 	return nil
 }
 
@@ -1017,7 +966,7 @@ func (a *API) addNotification(w http.ResponseWriter, r *http.Request) {
 			if now-one.TS > noteEcho {
 				break
 			}
-			if strings.Contains(one.Text, text) {
+			if one.Text == text {
 				ok(w, nil)
 				return
 			}
@@ -1180,6 +1129,10 @@ func (a *API) saveBody(w http.ResponseWriter, r *http.Request, save func(raw str
 	return true
 }
 
+type interfaceReporter interface {
+	InterfaceReport() (any, error)
+}
+
 func (a *API) about(w http.ResponseWriter, r *http.Request) {
 	sub, err := a.db.Subscription()
 	if err != nil {
@@ -1188,12 +1141,14 @@ func (a *API) about(w http.ResponseWriter, r *http.Request) {
 	}
 	up, down, _ := a.db.Traffic()
 
+	_, interfaces := a.platform.(interfaceReporter)
 	ok(w, map[string]any{
-		"version":   update.Version,
-		"tag":       sub.Tag,
-		"up":        up,
-		"down":      down,
-		"expiresAt": sub.ExpiresAt,
+		"interfaceReport": interfaces,
+		"version":         update.Version,
+		"tag":             sub.Tag,
+		"up":              up,
+		"down":            down,
+		"expiresAt":       sub.ExpiresAt,
 	})
 }
 
@@ -1223,7 +1178,11 @@ func ok(w http.ResponseWriter, obj any) {
 
 func fail(w http.ResponseWriter, err error) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"success": false, "msg": err.Error(), "obj": nil})
+	code, msg := fault.Of(err), err.Error()
+	if code.Client() {
+		msg = string(code)
+	}
+	json.NewEncoder(w).Encode(map[string]any{"success": false, "msg": msg, "code": code, "obj": nil})
 }
 
 func decode(w http.ResponseWriter, r *http.Request, dst any) bool {

@@ -65,11 +65,11 @@ func (p platform) SetCarriage(mbit int, profile string) {
 	p.c.rate.Store(int64(mbit))
 	p.c.profile.Store(&profile)
 	p.c.mu.Lock()
-	held, running := p.c.carried, p.c.running
+	held, live := p.c.carried, p.c.live
 	p.c.mu.Unlock()
-	if running && held != p.c.carriage() {
+	if live != nil && held != p.c.carriage() {
 		say("carry: the congestion control changed, the tunnel comes back with it")
-		go p.c.lost()
+		go p.c.lost(live, nil)
 	}
 }
 
@@ -298,11 +298,11 @@ func (p platform) SetRelays(list []clientstate.Relay, mode string) {
 		return
 	}
 	p.c.mu.Lock()
-	running := p.c.running
+	live := p.c.live
 	p.c.mu.Unlock()
-	if running {
+	if live != nil {
 		say("carry: the relays changed, the tunnel comes back with them")
-		go p.c.lost()
+		go p.c.lost(live, nil)
 	}
 }
 

@@ -42,6 +42,8 @@ const ClientExitSchema = z.object({
 
 export const ClientRecordSchema = z.object({
   id: z.number(),
+  uid: z.string().optional(),
+  editBase: z.string().optional(),
   tag: z.string(),
   uuid: z.string().optional(),
   group: z.string().optional(),
@@ -68,6 +70,8 @@ export const ClientRecordListSchema = z.array(ClientRecordSchema).nullable().tra
 
 export const EntrypointSchema = z.object({
   id: z.number(),
+  uid: z.string().optional(),
+  editBase: z.string().optional(),
   nodeId: z.number().optional(),
   tag: z.string().optional(),
   port: z.number().optional(),
@@ -79,6 +83,7 @@ export const EntrypointListSchema = z.array(EntrypointSchema).nullable().transfo
 export const ClientsSummarySchema = z.object({
   total: z.number(),
   active: z.number(),
+  sessionsKnown: z.boolean().optional(),
   online: nullableStringArray,
   expired: nullableStringArray,
   expiring: nullableStringArray,
@@ -86,6 +91,7 @@ export const ClientsSummarySchema = z.object({
 });
 
 export const ClientPageResponseSchema = z.object({
+  editBase: z.string().optional(),
   items: ClientRecordListSchema,
   total: z.number(),
   filtered: z.number(),
@@ -99,6 +105,8 @@ export const OnlinesSchema = nullableStringArray;
 
 export const GroupSummarySchema = z.object({
   id: z.number(),
+  uid: z.string().optional(),
+  editBase: z.string().optional(),
   tag: z.string(),
   clientCount: z.number(),
   entrypointIds: nullableNumberArray.optional(),

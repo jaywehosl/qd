@@ -114,11 +114,11 @@ export default function FlowCanvas({ lift, apart, fade, alive }: FlowCanvasProps
       const ratio = window.devicePixelRatio || 1;
       if (w <= 0 || h <= 0) return;
 
-      if (canvas!.width !== w * ratio || canvas!.height !== h * ratio) {
-        canvas!.width = w * ratio;
-        canvas!.height = h * ratio;
-      }
-      ink!.setTransform(ratio, 0, 0, ratio, 0, 0);
+      const pixelsX = Math.round(w * ratio);
+      const pixelsY = Math.round(h * ratio);
+      if (canvas!.width !== pixelsX) canvas!.width = pixelsX;
+      if (canvas!.height !== pixelsY) canvas!.height = pixelsY;
+      ink!.setTransform(pixelsX / w, 0, 0, pixelsY / h, 0, 0);
       ink!.clearRect(0, 0, w, h);
 
       const gap = beat === 0 ? 0 : now - beat;

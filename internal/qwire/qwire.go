@@ -13,6 +13,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/net/http2"
 
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/pace"
 	"github.com/jaywehosl/qd/internal/qsrv"
 	"github.com/jaywehosl/qd/internal/qsrv/transport/cip"
@@ -29,7 +30,6 @@ type Dialer struct {
 	token   string
 	held    map[string]*controlLink
 	dialing map[string]*dialing
-	misses  map[string]int
 	riding  map[string]*ride
 }
 
@@ -39,6 +39,10 @@ type dialing struct {
 }
 
 type controlLink struct {
+	active   int
+	draining bool
+	misses   int
+
 	tr   *http3.Transport
 	conn *quicconn.Conn
 	cc   *http3.ClientConn
@@ -51,11 +55,31 @@ type asker interface {
 	RoundTrip(*http.Request) (*http.Response, error)
 }
 
-func (l *controlLink) asker() asker {
+type requestConn struct {
+	asker
+	sign func(http.Header)
+	link *controlLink
+}
+
+func (l *controlLink) acquire(sign func(http.Header)) requestConn {
+	l.active++
 	if l.cc != nil {
-		return l.cc
+		return requestConn{l.cc, sign, l}
 	}
-	return l.h2
+	return requestConn{l.h2, sign, l}
+}
+
+func (d *Dialer) release(l *controlLink) {
+	if l == nil {
+		return
+	}
+	d.mu.Lock()
+	l.active--
+	closeLink := l.draining && l.active == 0
+	d.mu.Unlock()
+	if closeLink {
+		l.close()
+	}
 }
 
 func New() *Dialer { return NewKept(nil) }
@@ -65,7 +89,6 @@ func NewKept(keep func(fd uintptr)) *Dialer {
 		keep:    keep,
 		held:    map[string]*controlLink{},
 		dialing: map[string]*dialing{},
-		misses:  map[string]int{},
 		riding:  map[string]*ride{},
 	}
 }
@@ -91,20 +114,20 @@ func controlConfig() *quic.Config {
 	}
 }
 
-func (d *Dialer) conn(endpoint string) (asker, func(http.Header), error) {
+func (d *Dialer) conn(endpoint string) (requestConn, error) {
 	for {
 		d.mu.Lock()
 		if held := d.riding[endpoint]; held != nil && held.alive() {
 			d.mu.Unlock()
-			return held.via, held.sign, nil
+			return requestConn{held.via, held.sign, nil}, nil
 		}
 		token := d.token
 		sign := func(h http.Header) { h.Set(qsrv.HeaderToken, token) }
 		if l, ok := d.held[endpoint]; ok {
 			if l.alive() {
-				held := l.asker()
+				held := l.acquire(sign)
 				d.mu.Unlock()
-				return held, sign, nil
+				return held, nil
 			}
 			l.close()
 			delete(d.held, endpoint)
@@ -114,7 +137,7 @@ func (d *Dialer) conn(endpoint string) (asker, func(http.Header), error) {
 			d.mu.Unlock()
 			<-pending.done
 			if pending.err != nil {
-				return nil, nil, pending.err
+				return requestConn{}, pending.err
 			}
 			continue
 		}
@@ -132,17 +155,21 @@ func (d *Dialer) conn(endpoint string) (asker, func(http.Header), error) {
 
 		d.mu.Lock()
 		delete(d.dialing, endpoint)
-		if err == nil {
+		var cc requestConn
+		if held := d.riding[endpoint]; held != nil && held.alive() {
+			cc = requestConn{held.via, held.sign, nil}
+			err = nil
+		} else if err == nil {
 			d.held[endpoint] = link
+			cc = link.acquire(sign)
 		}
 		pending.err = err
 		d.mu.Unlock()
 		close(pending.done)
-
-		if err != nil {
-			return nil, nil, err
+		if link != nil && cc.link != link {
+			link.close()
 		}
-		return link.asker(), sign, nil
+		return cc, err
 	}
 }
 
@@ -191,7 +218,7 @@ func dialControl(endpoint string, keep func(fd uintptr), vias []cip.Via, only bo
 		tries = append(tries, roads.Try[*controlLink]{Rung: roads.Relay, Run: func(ctx context.Context) (*controlLink, error) {
 			conn, cc, err := cip.ReachH2(ctx, endpoint, keep, via)
 			if err != nil {
-				return nil, fmt.Errorf("relay: %w", err)
+				return nil, fault.Errorf(fault.Relay, "relay: %w", err)
 			}
 			return &controlLink{tcp: conn, h2: cc}, nil
 		}})
@@ -211,8 +238,11 @@ func (d *Dialer) Ride(endpoint string, via asker, alive func() bool, sign func(h
 	d.mu.Lock()
 	d.riding[endpoint] = held
 	if l, ok := d.held[endpoint]; ok {
-		l.close()
 		delete(d.held, endpoint)
+		l.draining = true
+		if l.active == 0 {
+			l.close()
+		}
 	}
 	d.mu.Unlock()
 	return func() {
@@ -224,13 +254,23 @@ func (d *Dialer) Ride(endpoint string, via asker, alive func() bool, sign func(h
 	}
 }
 
-func (d *Dialer) drop(endpoint string) {
+func (d *Dialer) report(endpoint string, l *controlLink, err error, timedOut bool) {
+	if l == nil {
+		return
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	delete(d.misses, endpoint)
-	if l, ok := d.held[endpoint]; ok {
-		l.close()
+	if d.held[endpoint] != l {
+		return
+	}
+	if err == nil {
+		l.misses = 0
+		return
+	}
+	l.misses++
+	if !timedOut || l.misses >= missesToDrop {
 		delete(d.held, endpoint)
+		l.close()
 	}
 }
 
@@ -248,21 +288,6 @@ func (l *controlLink) close() {
 
 const missesToDrop = 3
 
-func (d *Dialer) missed(endpoint string) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.misses[endpoint]++
-	return d.misses[endpoint] >= missesToDrop
-}
-
-func (d *Dialer) answered(endpoint string) {
-	d.mu.Lock()
-	if d.misses[endpoint] != 0 {
-		delete(d.misses, endpoint)
-	}
-	d.mu.Unlock()
-}
-
 func (d *Dialer) Reset() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -270,5 +295,4 @@ func (d *Dialer) Reset() {
 		l.close()
 		delete(d.held, endpoint)
 	}
-	clear(d.misses)
 }

@@ -18,7 +18,9 @@ func (state *controlState) keepSessions() {
 	tick := time.NewTicker(sessionSweep)
 	defer tick.Stop()
 	for range tick.C {
+		state.admin.RLock()
 		state.syncSessions()
+		state.admin.RUnlock()
 	}
 }
 

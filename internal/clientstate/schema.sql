@@ -1,5 +1,12 @@
 PRAGMA journal_mode = WAL;
 
+CREATE TABLE IF NOT EXISTS admin_state (
+    scope TEXT NOT NULL,
+    name TEXT NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (scope,name)
+);
+
 CREATE TABLE IF NOT EXISTS subscription (
     id           INTEGER PRIMARY KEY CHECK (id = 1),
     uri          TEXT    NOT NULL DEFAULT '',

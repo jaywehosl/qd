@@ -10,13 +10,16 @@ import { RandomUtil } from '@/utils';
 import { DateTimePicker } from '@/components/form';
 import type { ClientRecord } from '@/hooks/useClients';
 import { ClientFormSchema, ClientCreateFormSchema } from '@/schemas/client';
-import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { useCompactAdmin } from '@/hooks/useMediaQuery';
+import { faultDetail } from '@/lib/notice';
 
 interface ApiMsg { success?: boolean }
 
 interface ClientFormModalProps {
   open: boolean;
   client: ClientRecord | null;
+  createBase?: string;
+  currentBase?: string;
   groups?: string[];
   save: (client: Record<string, unknown>, id?: number) => Promise<ApiMsg | null>;
   onOpenChange: (open: boolean) => void;
@@ -37,11 +40,13 @@ function emptyForm(): FormState {
   return { tag: '', uuid: '', group: '', comment: '', expiryDate: null, admin: false, deviceLimit: 0, allowExit: 0 };
 }
 
-export default function ClientFormModal({ open, client, groups = [], save, onOpenChange }: ClientFormModalProps) {
+export default function ClientFormModal({ open, client, createBase, currentBase, groups = [], save, onOpenChange }: ClientFormModalProps) {
   const { t } = useTranslation();
   const message = getMessage();
+  const editBase = client ? client.editBase : createBase;
+  const stale = !editBase || editBase !== currentBase || (!!client && !client.uid);
   const isEdit = client !== null;
-  const { isMobile } = useMediaQuery();
+  const isMobile = useCompactAdmin();
 
   const [form, setForm] = useState<FormState>(emptyForm);
   const [submitting, setSubmitting] = useState(false);
@@ -69,12 +74,15 @@ export default function ClientFormModal({ open, client, groups = [], save, onOpe
   }, [open, client]);
 
   async function onSubmit() {
+    if (stale || submitting) return;
     const validated = (isEdit ? ClientFormSchema : ClientCreateFormSchema).safeParse(form);
     if (!validated.success) {
       message.error(t(validated.error.issues[0]?.message ?? 'somethingWentWrong'));
       return;
     }
     const payload: Record<string, unknown> = {
+      uid: client?.uid,
+      editBase,
       tag: form.tag.trim(),
       uuid: form.uuid.trim(),
       group: form.group,
@@ -104,11 +112,12 @@ export default function ClientFormModal({ open, client, groups = [], save, onOpe
   );
   const groupPick = (
     <Select
+      disabled={stale || submitting}
       value={form.group}
       onChange={(v) => update('group', v)}
       options={[
         { value: '', label: t('pages.clients.noGroup', { defaultValue: 'No group' }) },
-        ...groups.map((g) => ({ value: g, label: g })),
+        ...(stale ? [form.group].filter(Boolean) : groups).map((g) => ({ value: g, label: g })),
       ]}
     />
   );
@@ -143,6 +152,7 @@ export default function ClientFormModal({ open, client, groups = [], save, onOpe
     />
   );
   const adminLabel = t('pages.clients.admin', { defaultValue: 'Administrator' });
+  const warning = stale && <p className="ms-error" role="alert">{faultDetail('A106', t, t('editConflict'))}</p>;
 
   if (isMobile) {
     return (
@@ -159,12 +169,13 @@ export default function ClientFormModal({ open, client, groups = [], save, onOpe
         autoHeight
         footer={(
           <div className="ms-actions">
-            <Button onClick={() => onOpenChange(false)}>{t('cancel')}</Button>
-            <Button variant="primary" loading={submitting} onClick={onSubmit}>{isEdit ? t('save') : t('create')}</Button>
+            <Button disabled={submitting} onClick={() => onOpenChange(false)}>{t('cancel')}</Button>
+            <Button variant="primary" loading={submitting} disabled={stale} onClick={onSubmit}>{isEdit ? t('save') : t('create')}</Button>
           </div>
         )}
       >
         <div className="mf">
+          {warning}
           <Field label={t('pages.clients.tag', { defaultValue: 'Tag' })}>{tagField}</Field>
           <Field label={t('pages.clients.uuid', { defaultValue: 'UUID' })}>{uuidField}</Field>
           <Field label={t('pages.clients.group')}>{groupPick}</Field>
@@ -210,7 +221,7 @@ export default function ClientFormModal({ open, client, groups = [], save, onOpe
           <div className="cf-foot__group">{groupPick}</div>
           <span className="cf-foot__actions">
             <Button onClick={() => onOpenChange(false)}>{t('cancel')}</Button>
-            <Button variant="primary" loading={submitting} onClick={onSubmit}>
+            <Button variant="primary" loading={submitting} disabled={stale} onClick={onSubmit}>
               {isEdit ? t('save') : t('create')}
             </Button>
           </span>
@@ -218,6 +229,7 @@ export default function ClientFormModal({ open, client, groups = [], save, onOpe
       }
     >
       <div className="cf-form">
+        {warning}
         <div className="cf-pair">
           <Field label={t('pages.clients.tag', { defaultValue: 'Tag' })}>{tagField}</Field>
           <Field label={t('pages.clients.uuid', { defaultValue: 'UUID' })}>{uuidField}</Field>

@@ -73,7 +73,7 @@ func (a *API) dnsRecordSave(w http.ResponseWriter, r *http.Request) {
 		row["enable"] = true
 	}
 
-	results, err := a.write("dns.records.save", row)
+	results, err := a.write(r, "dns.records.save", row)
 	if err != nil {
 		sendFailWith(w, err, results)
 		return
@@ -82,9 +82,7 @@ func (a *API) dnsRecordSave(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) dnsRecordDelete(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		ID int `json:"id"`
-	}
+	var body rowRef
 	if err := bindBody(r, &body); err != nil {
 		sendFail(w, err)
 		return
@@ -94,7 +92,7 @@ func (a *API) dnsRecordDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	results, err := a.write("dns.records.delete", map[string]any{"id": body.ID})
+	results, err := a.write(r, "dns.records.delete", body)
 	if err != nil {
 		sendFailWith(w, err, results)
 		return
@@ -129,7 +127,7 @@ func (a *API) dnsLists(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) dnsListsRefresh(w http.ResponseWriter, r *http.Request) {
-	results, err := a.write("dns.lists.refresh", nil)
+	results, err := a.write(r, "dns.lists.refresh", nil)
 	if err != nil {
 		sendFailWith(w, err, results)
 		return
@@ -138,7 +136,7 @@ func (a *API) dnsListsRefresh(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) dnsFlush(w http.ResponseWriter, r *http.Request) {
-	results, err := a.write("dns.flush", nil)
+	results, err := a.write(r, "dns.flush", nil)
 	if err != nil {
 		sendFailWith(w, err, results)
 		return

@@ -12,6 +12,9 @@ UNIT="/etc/systemd/system/$SERVICE.service"
 KEEP="$PREFIX/previous"
 
 MODE=""
+MIGRATE_FILE=""
+MIGRATE_CONFIRM=""
+MIGRATE_CONFLICT=""
 WANT_VERSION=""
 LOCAL_DIR=""
 ASSUME_YES=0
@@ -26,8 +29,15 @@ ADMIN_UUID="${QD_ADMIN_UUID:-}"
 GROUP_TAG=""
 ADDRESS=""
 NETWORK_KEY="${QD_NETWORK_KEY:-}"
-NODE_TAG=""
 NODE_UUID="${QD_NODE_UUID:-}"
+SSH_BOOTSTRAP="${QD_SSH_BOOTSTRAP:-}"
+if [ -n "$SSH_BOOTSTRAP" ]; then
+    IFS= read -r NETWORK_KEY || exit 1
+    IFS= read -r NODE_UUID || exit 1
+    IFS= read -r ADMIN_UUID || exit 1
+    [ -n "$NETWORK_KEY" ] && [ -n "$NODE_UUID" ] && [ -n "$ADMIN_UUID" ] || exit 1
+fi
+NODE_TAG=""
 NODE_ID=""
 NAT_SLOT=""
 ROLE="ingress"
@@ -44,7 +54,14 @@ DNS_MAX_TTL=3600
 DNS_STALE=60
 
 STAGE=""
-trap 'rc=$?; [ -n "$STAGE" ] && rm -rf "$STAGE"; exit $rc' EXIT
+INSTALL_ERROR=1
+finish_installer() {
+    local rc=$?
+    if [ -n "$STAGE" ]; then rm -rf "$STAGE"; fi
+    if [ "$rc" -ne 0 ] && [ -n "$SSH_BOOTSTRAP" ]; then rc="$INSTALL_ERROR"; fi
+    exit "$rc"
+}
+trap finish_installer EXIT
 
 if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
     BOLD=$'\033[1m'; DIM=$'\033[2m'; RED=$'\033[31m'; GRN=$'\033[32m'
@@ -71,6 +88,7 @@ signed() {
 }
 check_signature() {
     if ! openssl pkeyutl -help 2>&1 | grep -q -- '-rawin'; then
+        if [ -n "$MIGRATE_FILE" ]; then die "install OpenSSL 3 to verify the migration release"; fi
         warn "$(openssl version | cut -d' ' -f1-2) cannot check Ed25519 signatures (OpenSSL 3.0 can), only the checksums are verified"
         return 0
     fi
@@ -111,6 +129,16 @@ asks nothing and writes exactly what the panel handed it.
   --yes                              never ask, requires --mode on an existing install
   --help
 
+Moving an existing node to an empty server:
+  --migrate-in FILE --domain NAME [--node-id N]
+                                     preview a node export or panel backup
+  --confirm-migration TOKEN          repeat the preview with its token to install
+  --cert FILE --key-file FILE        use a local certificate before switching DNS
+
+For a full copy use qd-node -migrate-out FILE on the old host. Keep it private.
+Compare SHA-256 after transfer. Stop the old node before confirming. The port
+comes from the copy. Without a local certificate, point DNS here for certbot.
+
 Starting a network, asked when absent:
   --admin TAG --group TAG            the first administrator and the first group
 
@@ -139,6 +167,16 @@ while [ $# -gt 0 ]; do
         -*) [ $# -ge 2 ] || die "$1 needs a value" ;;
     esac
     case "$1" in
+        --migrate-in|--confirm-migration|--domain|--address|--host|--node-id|--cert|--key-file|--email|--no-cert|--version|--from|--yes|-y) ;;
+        *) MIGRATE_CONFLICT="$1" ;;
+    esac
+    case "$1" in
+        --migrate-in)
+            [ -n "$2" ] && [ -z "$MIGRATE_FILE" ] || die "pass one file to --migrate-in"
+            MIGRATE_FILE="$2"; shift 2 ;;
+        --confirm-migration)
+            [[ "$2" =~ ^[0-9a-f]{64}$ ]] && [ -z "$MIGRATE_CONFIRM" ] || die "pass the token from the preview"
+            MIGRATE_CONFIRM="$2"; shift 2 ;;
         --mode)        MODE="${2:-}"; shift 2 ;;
         --version)     WANT_VERSION="${2:-}"; shift 2 ;;
         --from)        LOCAL_DIR="${2:-}"; shift 2 ;;
@@ -245,14 +283,9 @@ has_ipv6() {
 }
 
 resolve_records() {
-    local name="$1" kind="$2"
-    getent ahostsv4 "$name" 2>/dev/null | awk '{print $1}' | sort -u > /tmp/qd-a.$$
-    getent ahostsv6 "$name" 2>/dev/null | awk '{print $1}' | sort -u > /tmp/qd-aaaa.$$
-    case "$kind" in
-        a) cat /tmp/qd-a.$$ ;;
-        aaaa) cat /tmp/qd-aaaa.$$ ;;
-    esac
-    rm -f /tmp/qd-a.$$ /tmp/qd-aaaa.$$
+    local family=ahostsv4
+    if [ "$2" = aaaa ]; then family=ahostsv6; fi
+    getent "$family" "$1" 2>/dev/null | awk '{print $1}' | sort -u || true
 }
 
 check_domain() {
@@ -340,6 +373,7 @@ issue_certificate() {
     if have_certificate "$name"; then
         certbot_paths "$name"
         good "certificate for $name is already here"
+        ensure_renewal_hook
         return 0
     fi
 
@@ -365,13 +399,21 @@ issue_certificate() {
     CERT_ISSUED=1
     certbot_paths "$name"
     good "certificate in /etc/letsencrypt/live/$name"
+    ensure_renewal_hook
+}
 
-    mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-    cat >/etc/letsencrypt/renewal-hooks/deploy/qd-node.sh <<'HOOK'
+ensure_renewal_hook() {
+    local hook="$LE/renewal-hooks/deploy/qd-node.sh"
+    if [ -e "$hook" ] || [ -L "$hook" ]; then
+        [ -x "$hook" ] || warn "existing renewal hook is not executable: $hook"
+        return 0
+    fi
+    mkdir -p "$LE/renewal-hooks/deploy"
+    cat >"$hook" <<'HOOK'
 #!/bin/sh
 systemctl restart qd-node 2>/dev/null || true
 HOOK
-    chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/qd-node.sh
+    chmod 0755 "$hook"
     good "renewal restarts the node"
 }
 
@@ -619,6 +661,7 @@ tune_buffers() {
         return 0
     fi
 
+    mkdir -p /etc/sysctl.d
     cat >/etc/sysctl.d/99-qd.conf <<SYSCTLCONF
 net.core.rmem_max = $want
 net.core.wmem_max = $want
@@ -656,6 +699,10 @@ open_firewall() {
 
 verify_live() {
     local name="$1" port="$2" ok=1
+    local route=()
+    if [ -n "$MIGRATE_FILE" ]; then
+        route=(--noproxy '*' --resolve "$name:$port:127.0.0.1")
+    fi
 
     step "checking the node answers"
     if ss -lun 2>/dev/null | grep -qE "[:.]$port[[:space:]]"; then
@@ -666,7 +713,7 @@ verify_live() {
     fi
 
     local code
-    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "https://$name:$port/" 2>/dev/null || true)"
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${route[@]}" "https://$name:$port/" 2>/dev/null || true)"
     case "$code" in
         2*|3*|4*) good "the site answers on tcp/$port (http $code)" ;;
         *)
@@ -698,7 +745,7 @@ wait_healthy() {
     return 1
 }
 
-joining() { [ -n "$NETWORK_KEY" ]; }
+joining() { [ -n "$NETWORK_KEY" ] && { [ -z "$SSH_BOOTSTRAP" ] || [ -z "${QD_SSH_GROUP:-}" ]; }; }
 
 require_arg() {
     [ -n "$2" ] || die "joining a network needs $1"
@@ -724,11 +771,15 @@ take_join_arguments() {
     step "joining as $NODE_TAG, $ROLE on $ADDRESS:$PORT"
 }
 
+valid_domain() {
+    [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$ ]]
+}
+
 ask_domain() {
     local value
     while true; do
         value="$(ask "domain clients dial" "$DOMAIN")"
-        if [[ "$value" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$ ]]; then
+        if valid_domain "$value"; then
             printf "%s" "$value"; return 0
         fi
         warn "a domain name, like node.example.com — the certificate is issued for it"
@@ -752,16 +803,23 @@ ask_install_questions() {
 
 initialise_database() {
     step "writing the database"
+    if [ -n "$SSH_BOOTSTRAP" ] && { anything_here || [ -e "$CONF" ] || is_running; }; then
+        die "installation target changed"
+    fi
     mkdir -p "$STATE"
     local out
-    if ! out="$("$STAGE/qd-node" -init -db "$DB" \
-        -key "$NETWORK_KEY" -port "$PORT" -address "$ADDRESS" \
-        -role "$ROLE" -tag "$NODE_TAG" -node-uuid "$NODE_UUID" -node-id "${NODE_ID:-0}" ${NAT_SLOT:+-nat-slot "$NAT_SLOT"} \
-        -admin "$ADMIN_TAG" -admin-uuid "$ADMIN_UUID" -group "$GROUP_TAG" \
+    local identity=(-key "$NETWORK_KEY" -node-uuid "$NODE_UUID" -admin-uuid "$ADMIN_UUID")
+    if [ -n "$SSH_BOOTSTRAP" ]; then
+        if joining; then identity=(-join-stdin); else identity=(-first-stdin); fi
+    fi
+    if ! out="$({ if [ -n "$SSH_BOOTSTRAP" ]; then printf '%s\n' "$NETWORK_KEY" "$NODE_UUID" "$ADMIN_UUID" "$SSH_BOOTSTRAP"; fi; } | \
+        "$STAGE/qd-node" -init -db "$DB" "${identity[@]}" -port "$PORT" -address "$ADDRESS" \
+        -role "$ROLE" -tag "$NODE_TAG" -node-id "${NODE_ID:-0}" ${NAT_SLOT:+-nat-slot "$NAT_SLOT"} \
+        -admin "$ADMIN_TAG" -group "$GROUP_TAG" \
         -dns1 "$DNS1" -dns2 "$DNS2" -dns-cache "$DNS_CACHE" \
         -dns-min-ttl "$DNS_MIN_TTL" -dns-max-ttl "$DNS_MAX_TTL" -dns-stale "$DNS_STALE" \
         -config "$CONF" -authority "$AUTHORITY" -cert "$CERT" -key-file "$KEYFILE")"; then
-        rm -f "$DB" "$DB-wal" "$DB-shm"
+        if [ -z "$SSH_BOOTSTRAP" ]; then rm -f "$DB" "$DB-wal" "$DB-shm"; fi
         die "the node refused to write the database"
     fi
     printf "%s\n" "$out" >"$STATE/first-node.txt"
@@ -771,22 +829,7 @@ initialise_database() {
 
 field() { printf "%s\n" "$1" | sed -n "s/^$2=//p"; }
 
-do_install() {
-    ask_install_questions
-    check_domain "$DOMAIN"
-    check_ports
-
-    local tag; tag="$(resolve_version)"
-    fetch_release "$tag"
-
-    if [ "$WANT_CERT" -eq 1 ]; then
-        issue_certificate "$DOMAIN"
-    else
-        warn "no certificate asked for: clients refuse this node until it has one they trust"
-    fi
-    [ -n "$AUTHORITY" ] || AUTHORITY="$DOMAIN:$PORT"
-
-    local out; out="$(initialise_database)"
+start_installed_node() {
     install_files
     write_unit
     cap_journal
@@ -800,7 +843,85 @@ do_install() {
         journalctl -u "$SERVICE" -n 25 --no-pager >&2 || true
         die "install finished but the service is not healthy"
     fi
-    verify_live "$DOMAIN" "$PORT"
+    verify_live "$1" "$PORT"
+}
+
+do_migrate() {
+    [ -n "$MIGRATE_FILE" ] || die "--confirm-migration requires --migrate-in"
+    [ -z "$MIGRATE_CONFLICT" ] || die "cannot combine --migrate-in with $MIGRATE_CONFLICT"
+    [ -z "$NETWORK_KEY$NODE_UUID$ADMIN_UUID" ] || die "clear QD_NETWORK_KEY, QD_NODE_UUID and QD_ADMIN_UUID for migration"
+    valid_domain "$DOMAIN" || die "pass the existing domain with --domain"
+    [ -f "$MIGRATE_FILE" ] || die "missing migration file"
+    if anything_here || is_running || [ -e "$CONF" ]; then
+        die "migration requires an empty destination"
+    fi
+    if [ -n "$CERT$KEYFILE" ]; then
+        [ -f "$CERT" ] && [ -f "$KEYFILE" ] || die "supply both --cert and --key-file"
+        WANT_CERT=0
+    fi
+    local tag preview token authority host
+    local args=(-migrate-in "$MIGRATE_FILE" -db "$DB" -config "$CONF" -address "$DOMAIN")
+    if [ -n "$NODE_ID" ]; then
+        [[ "$NODE_ID" =~ ^[1-9][0-9]*$ ]] || die "invalid --node-id"
+        args+=(-node-id "$NODE_ID")
+    fi
+    tag="$(resolve_version)"
+    fetch_release "$tag"
+    preview="$("$STAGE/qd-node" "${args[@]}")" || die "cannot preview this copy with the selected release"
+    token="$(field "$preview" confirm-migration)"
+    PORT="$(field "$preview" port)"
+    authority="$(field "$preview" authority)"
+    host="${authority%:*}"
+    [[ "$token" =~ ^[0-9a-f]{64}$ && "$PORT" =~ ^[0-9]{1,5}$ ]] || die "invalid migration preview"
+    valid_domain "$host" && [ "$authority" = "$host:$PORT" ] || die "invalid certificate hostname"
+    printf '%s\n' "$preview"
+    if [ -z "$MIGRATE_CONFIRM" ]; then
+        say "Compare the checksum and node above. Stop the old node before confirming."
+        say "Repeat this command with --confirm-migration $token to install."
+        return 0
+    fi
+    [ "$MIGRATE_CONFIRM" = "$token" ] || die "file or node changed, repeat the preview"
+    require_tools
+    if [ -z "$CERT" ] && have_certificate "$host"; then
+        certbot_paths "$host"
+        WANT_CERT=0
+    fi
+    if [ "$WANT_CERT" -eq 1 ]; then
+        check_domain "$host"
+    elif [ -z "$CERT" ]; then
+        die "migration needs a certificate, supply --cert and --key-file"
+    fi
+    check_ports
+    if [ "$WANT_CERT" -eq 1 ]; then issue_certificate "$host"; fi
+    "$STAGE/qd-node" "${args[@]}" -cert "$CERT" -key-file "$KEYFILE" -confirm-migration "$token" >/dev/null || die "migration failed"
+    start_installed_node "$host"
+    good "migrated $DOMAIN:$PORT, verified on this host"
+    say "Check DNS for $DOMAIN and reconnect an existing client."
+}
+
+do_install() {
+    ask_install_questions
+    INSTALL_ERROR=75
+    check_domain "$DOMAIN"
+    INSTALL_ERROR=76
+    check_ports
+
+    INSTALL_ERROR=77
+    local tag; tag="$(resolve_version)"
+    fetch_release "$tag"
+
+    INSTALL_ERROR=78
+    if [ "$WANT_CERT" -eq 1 ]; then
+        issue_certificate "$DOMAIN"
+    else
+        warn "no certificate asked for: clients refuse this node until it has one they trust"
+    fi
+    [ -n "$AUTHORITY" ] || AUTHORITY="$DOMAIN:$PORT"
+
+    INSTALL_ERROR=79
+    local out; out="$(initialise_database)"
+    INSTALL_ERROR=80
+    start_installed_node "$DOMAIN"
 
     if joining; then
         cat <<JOINED
@@ -1047,6 +1168,10 @@ do_uninstall() {
 
 banner
 require_root
+if [ -n "$MIGRATE_FILE$MIGRATE_CONFIRM" ]; then
+    do_migrate
+    exit 0
+fi
 require_tools
 choose_mode
 

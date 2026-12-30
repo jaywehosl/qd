@@ -99,7 +99,13 @@
  	c.connState.Version = c.version
  }
  
-@@ -1943,6 +1962,10 @@
+@@ -711,0 +731,5 @@
++				select {
++				case req := <-pm.retire:
++					req.done <- c.retireTransport(pm, req.tr)
++				default:
++				}
+@@ -1943,6 +1967,10 @@
  		err = c.connIDGenerator.Retire(frame.SequenceNumber, destConnID, rcvTime.Add(3*c.rttStats.PTO(false)))
  	case *wire.HandshakeDoneFrame:
  		err = c.handleHandshakeDoneFrame(rcvTime)
@@ -110,7 +116,7 @@
  	default:
  		err = fmt.Errorf("unexpected frame type: %s", reflect.ValueOf(&frame).Elem().Type().Name())
  	}
-@@ -1955,6 +1978,7 @@
+@@ -1955,6 +1983,7 @@
  	// Discard packets once the amount of queued packets is larger than
  	// the channel size, protocol.MaxConnUnprocessedPackets
  	if c.receivedPackets.Len() >= protocol.MaxConnUnprocessedPackets {
@@ -118,7 +124,7 @@
  		if c.qlogger != nil {
  			var datagramID qlog.DatagramID
  			if wire.IsLongHeaderPacket(p.data[0]) {
-@@ -1970,12 +1994,19 @@
+@@ -1970,12 +1999,19 @@
  		return
  	}
  	c.receivedPackets.PushBack(p)
@@ -138,7 +144,7 @@
  }
  
  func (c *Conn) handleConnectionCloseFrame(frame *wire.ConnectionCloseFrame) error {
-@@ -2135,6 +2166,7 @@
+@@ -2135,6 +2171,7 @@
  			c.sentPacketHandler.SetMaxDatagramSize(mtu)
  		}
  	}
@@ -146,7 +152,7 @@
  	return c.cryptoStreamHandler.SetLargest1RTTAcked(frame.LargestAcked())
  }
  
-@@ -2423,6 +2455,9 @@
+@@ -2423,6 +2460,9 @@
  	c.keepAliveInterval = min(c.config.KeepAlivePeriod, c.idleTimeout/2)
  	c.streamsMap.HandleTransportParameters(params)
  	c.frameParser.SetAckDelayExponent(params.AckDelayExponent)
@@ -156,7 +162,7 @@
  	c.connFlowController.UpdateSendWindow(params.InitialMaxData)
  	c.rttStats.SetMaxAckDelay(params.MaxAckDelay)
  	c.connIDGenerator.SetMaxActiveConnIDs(params.ActiveConnectionIDLimit)
-@@ -2563,6 +2598,7 @@
+@@ -2563,6 +2603,7 @@
  		ecn := c.sentPacketHandler.ECNMode(true)
  		if _, err := c.appendOneShortHeaderPacket(buf, c.maxPacketSize(), ecn, now); err != nil {
  			if err == errNothingToPack {
@@ -164,7 +170,7 @@
  				buf.Release()
  				return nil
  			}
-@@ -2593,23 +2629,35 @@
+@@ -2593,23 +2634,35 @@
  	}
  }
  
@@ -200,7 +206,7 @@
  		}
  
  		if !dontSendMore {
-@@ -2627,14 +2675,18 @@
+@@ -2627,14 +2680,18 @@
  
  		// Append another packet if
  		// 1. The congestion controller and pacer allow sending more
@@ -222,7 +228,7 @@
  
  		if dontSendMore {
  			return nil
-@@ -3095,6 +3147,7 @@
+@@ -3095,6 +3152,7 @@
  		200*time.Millisecond, // initial RTT estimate
  		func() {
  			runner := (*packetHandlerMap)(t)
@@ -230,7 +236,7 @@
  			c.connIDGenerator.AddConnRunner(
  				runner,
  				connRunnerCallbacks{
-@@ -3107,6 +3160,41 @@
+@@ -3107,6 +3165,110 @@
  	), nil
  }
  
@@ -263,16 +269,85 @@
 +func (c *Conn) qdAdoptRunner(runner qdResetRunner) {
 +	c.qdResetMu.Lock()
 +	defer c.qdResetMu.Unlock()
++	if slices.Contains(c.qdRunners, runner) {
++		return
++	}
 +	c.qdRunners = append(c.qdRunners, runner)
 +	for token := range c.qdResetTokens {
 +		runner.AddResetToken(token, c)
 +	}
 +}
 +
++type retireTransport struct {
++	tr   *Transport
++	done chan bool
++}
++
++func (c *Conn) RetireTransport(tr *Transport) bool {
++	pm := c.pathManagerOutgoing.Load()
++	if pm == nil || tr == nil {
++		return false
++	}
++	req := retireTransport{tr: tr, done: make(chan bool, 1)}
++	select {
++	case pm.retire <- req:
++		c.scheduleSending()
++	case <-c.ctx.Done():
++		return true
++	}
++	select {
++	case ok := <-req.done:
++		return ok
++	case <-c.ctx.Done():
++		return true
++	}
++}
++
++func (c *Conn) retireTransport(pm *pathManagerOutgoing, tr *Transport) bool {
++	pm.mx.Lock()
++	defer pm.mx.Unlock()
++	if active, ok := c.conn.(*sconn); !ok || active.rawConn == tr.conn {
++		return false
++	}
++	for id, path := range pm.paths {
++		if path.tr == tr && (id == pm.activePath || path == pm.pathToSwitchTo) {
++			return false
++		}
++	}
++	for id, path := range pm.paths {
++		if path.tr == tr {
++			pm.retireConnID(id)
++			delete(pm.paths, id)
++		}
++	}
++	runner := (*packetHandlerMap)(tr)
++	delete(c.connIDGenerator.connRunners, runner)
++	c.qdResetMu.Lock()
++	defer c.qdResetMu.Unlock()
++	c.qdRunners = slices.DeleteFunc(c.qdRunners, func(r qdResetRunner) bool { return r == runner })
++	tr.mutex.Lock()
++	defer tr.mutex.Unlock()
++	owned := func(handler packetHandler) bool {
++		wrapped, ok := handler.(*wrappedConn)
++		return handler == c || ok && wrapped.Conn == c
++	}
++	for id, handler := range tr.handlers {
++		if owned(handler) {
++			delete(tr.handlers, id)
++		}
++	}
++	for token, handler := range tr.resetTokens {
++		if owned(handler) {
++			delete(tr.resetTokens, token)
++		}
++	}
++	return true
++}
++
  // HandshakeComplete blocks until the handshake completes (or fails).
  // For the client, data sent before completion of the handshake is encrypted with 0-RTT keys.
  // For the server, data sent before completion of the handshake is encrypted with 1-RTT keys,
-@@ -3147,3 +3235,52 @@
+@@ -3147,3 +3309,52 @@
  func estimateMaxPayloadSize(mtu protocol.ByteCount) protocol.ByteCount {
  	return mtu - 1 /* type byte */ - 20 /* maximum connection ID length */ - 16 /* tag size */
  }
@@ -3568,14 +3643,18 @@
  	}
 --- a/path_manager_outgoing.go
 +++ b/path_manager_outgoing.go
-@@ -300,6 +300,7 @@
+@@ -118,0 +119 @@
++	retire          chan retireTransport
+@@ -139,0 +141 @@
++		retire:          make(chan retireTransport, 1),
+@@ -300,6 +302,7 @@
  	}
  	p := pm.pathToSwitchTo
  	pm.pathToSwitchTo = nil
 +	pm.retireConnID(pm.activePath)
  	return p.tr, true
  }
- 
+
 --- a/http3/state_tracking_stream.go
 +++ b/http3/state_tracking_stream.go
 @@ -5,11 +5,16 @@

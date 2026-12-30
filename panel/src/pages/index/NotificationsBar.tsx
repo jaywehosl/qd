@@ -36,7 +36,7 @@ export default function NotificationsBar() {
   };
 
   return (
-    <div className={`notif-bar ${notifyOpen ? 'is-open' : ''}`} aria-hidden={!notifyOpen}>
+    <div className={`notif-bar ${notifyOpen ? 'is-open' : ''}`} aria-hidden={!notifyOpen} inert={!notifyOpen}>
       <div className="notif-container">
         {total === 0 ? (
           <div className="notif-empty">

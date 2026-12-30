@@ -2,17 +2,17 @@ package qdmobile
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"time"
 
 	"github.com/jaywehosl/qd/internal/clientapi"
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/localapi"
 	"github.com/jaywehosl/qd/internal/panel"
 	"github.com/jaywehosl/qd/web"
 )
 
-var errRefused = errors.New("the system refused to establish the tunnel")
+var errRefused = fault.New(fault.Tunnel, "the system refused to establish the tunnel")
 
 func (c *Client) Page() (string, error) {
 	wire := c.wire()
@@ -27,9 +27,9 @@ func (c *Client) Page() (string, error) {
 		return "", err
 	}
 
-	c.seat = panel.NewSeat(c.key, c.db, wire)
+	c.seat = panel.NewSeat(c.key, c.db, wire, c.host)
 	c.api.Raise, c.api.Lower = c.raise, c.lower
-	routes := c.api.Routes()
+	routes := c.seat.WithSetup(c.api.Routes(), c.api.Import)
 	srv, err := localapi.New(localapi.Config{
 		Page:    files,
 		Guarded: true,

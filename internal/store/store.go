@@ -18,7 +18,44 @@ import (
 var schema string
 
 type DB struct {
-	sql *sql.DB
+	sql    *sql.DB
+	tx     *sql.Tx
+	legacy bool
+}
+
+type queries interface {
+	Query(string, ...any) (*sql.Rows, error)
+	QueryRow(string, ...any) *sql.Row
+	Exec(string, ...any) (sql.Result, error)
+}
+
+func (d *DB) query() queries {
+	if d.tx != nil {
+		return d.tx
+	}
+	return d.sql
+}
+
+func (d *DB) transact(run func(*DB) error) error {
+	if d.tx != nil {
+		return run(d)
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = run(&DB{tx: tx}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (d *DB) identityColumn() string {
+	if d.legacy {
+		return "''"
+	}
+	return "uid"
 }
 
 func Open(path string) (*DB, error) {
@@ -32,6 +69,19 @@ func Open(path string) (*DB, error) {
 		return nil, fmt.Errorf("store: applying schema: %w", err)
 	}
 	for _, add := range []string{
+		`ALTER TABLE operations ADD COLUMN kind TEXT NOT NULL DEFAULT 'sync'`,
+		`ALTER TABLE operations ADD COLUMN actor_tag TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE operations ADD COLUMN device TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE operations ADD COLUMN finished_at INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE operations ADD COLUMN reason TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE operations ADD COLUMN restarting INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE operations ADD COLUMN details TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE edits ADD COLUMN details TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE nodes ADD COLUMN uid TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE clients ADD COLUMN uid TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE groups ADD COLUMN uid TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE entrypoints ADD COLUMN uid TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE dns_records ADD COLUMN uid TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE clients ADD COLUMN admin INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE clients ADD COLUMN device_limit INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE devices ADD COLUMN model TEXT NOT NULL DEFAULT ''`,
@@ -56,10 +106,10 @@ func Open(path string) (*DB, error) {
 		`ALTER TABLE network ADD COLUMN brutal_mbit INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE network ADD COLUMN bbr_profile TEXT NOT NULL DEFAULT 'standard'`,
 		`ALTER TABLE network ADD COLUMN max_streams INTEGER NOT NULL DEFAULT 65536`,
-		`ALTER TABLE network ADD COLUMN stream_window INTEGER NOT NULL DEFAULT 2048`,
-		`ALTER TABLE network ADD COLUMN max_stream_window INTEGER NOT NULL DEFAULT 6144`,
-		`ALTER TABLE network ADD COLUMN conn_window INTEGER NOT NULL DEFAULT 3072`,
-		`ALTER TABLE network ADD COLUMN max_conn_window INTEGER NOT NULL DEFAULT 15360`,
+		`ALTER TABLE network ADD COLUMN stream_window INTEGER NOT NULL DEFAULT 512`,
+		`ALTER TABLE network ADD COLUMN max_stream_window INTEGER NOT NULL DEFAULT 16384`,
+		`ALTER TABLE network ADD COLUMN conn_window INTEGER NOT NULL DEFAULT 98304`,
+		`ALTER TABLE network ADD COLUMN max_conn_window INTEGER NOT NULL DEFAULT 98304`,
 		`ALTER TABLE network ADD COLUMN idle_seconds INTEGER NOT NULL DEFAULT 90`,
 		`ALTER TABLE network ADD COLUMN keepalive_seconds INTEGER NOT NULL DEFAULT 15`,
 		`ALTER TABLE network ADD COLUMN socket_buffer INTEGER NOT NULL DEFAULT 2048`,
@@ -68,6 +118,8 @@ func Open(path string) (*DB, error) {
 		`ALTER TABLE nodes ADD COLUMN key_path TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE network ADD COLUMN ech_name TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE nodes ADD COLUMN nat_slot INTEGER NOT NULL DEFAULT -1`,
+		`ALTER TABLE nodes ADD COLUMN retired INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE nodes ADD COLUMN retirement_ref TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE network ADD COLUMN client_version TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE network ADD COLUMN client_releases TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE groups ADD COLUMN allow_dev INTEGER NOT NULL DEFAULT 0`,
@@ -75,7 +127,6 @@ func Open(path string) (*DB, error) {
 		`ALTER TABLE network ADD COLUMN block_tier TEXT NOT NULL DEFAULT 'pro'`,
 		`ALTER TABLE network ADD COLUMN block_tif INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE dns_records ADD COLUMN allow INTEGER NOT NULL DEFAULT 0`,
-		`UPDATE network SET max_streams = 65536 WHERE max_streams = 4096`,
 		`ALTER TABLE network ADD COLUMN ipv6 INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE network ADD COLUMN ech_secret TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE exit_log ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`,
@@ -94,6 +145,14 @@ func Open(path string) (*DB, error) {
 		}
 	}
 	d := &DB{sql: h}
+	if err := d.migrateWindows(); err != nil {
+		h.Close()
+		return nil, err
+	}
+	if err := d.assignIDs(); err != nil {
+		h.Close()
+		return nil, err
+	}
 	d.settleSlots()
 	return d, nil
 }
@@ -108,7 +167,12 @@ func OpenRead(path string) (*DB, error) {
 		h.Close()
 		return nil, err
 	}
-	return &DB{sql: h}, nil
+	var count int
+	if err := h.QueryRow("SELECT count(*) FROM pragma_table_info('nodes') WHERE name='uid'").Scan(&count); err != nil {
+		h.Close()
+		return nil, err
+	}
+	return &DB{sql: h, legacy: count == 0}, nil
 }
 
 func (d *DB) Close() error { return d.sql.Close() }
@@ -163,7 +227,7 @@ func (d *DB) SetNetworkKey(key string, now int64) error {
 	return err
 }
 
-func scan(h *sql.DB, query string, fn func(*sql.Rows) error, args ...any) error {
+func scan(h queries, query string, fn func(*sql.Rows) error, args ...any) error {
 	rows, err := h.Query(query, args...)
 	if err != nil {
 		return fmt.Errorf("store: %s: %w", query, err)

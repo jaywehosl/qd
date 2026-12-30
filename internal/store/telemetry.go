@@ -178,20 +178,31 @@ func (d *DB) CountDevices(clientID int) (int, error) {
 }
 
 func (d *DB) BlockDevice(clientID int, fingerprint string, blocked bool) error {
-	res, err := d.sql.Exec(
-		`UPDATE devices SET blocked = ? WHERE client_id = ? AND fingerprint = ?`,
-		blocked, clientID, fingerprint)
-	if err != nil {
-		return err
-	}
-	if affected, _ := res.RowsAffected(); affected == 0 {
+	if clientID <= 0 || fingerprint == "" {
 		return ErrNotFound
 	}
-	return nil
+	return d.transact(func(local *DB) error {
+		tx := local.tx
+		res, err := tx.Exec(`INSERT INTO devices(client_id,fingerprint,blocked)
+		SELECT id,?,? FROM clients WHERE id=?
+		ON CONFLICT(client_id,fingerprint) DO UPDATE SET blocked=excluded.blocked`, fingerprint, blocked, clientID)
+		if err != nil {
+			return err
+		}
+		if affected, _ := res.RowsAffected(); affected == 0 {
+			return ErrNotFound
+		}
+		if !blocked {
+			if _, err := tx.Exec(`DELETE FROM devices WHERE client_id=? AND fingerprint=? AND first_seen=0 AND last_seen=0`, clientID, fingerprint); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (d *DB) ForgetDevice(clientID int, fingerprint string) (int, error) {
-	return removed(d.sql.Exec(`DELETE FROM devices WHERE client_id = ? AND fingerprint = ?`, clientID, fingerprint))
+	return removed(d.query().Exec(`DELETE FROM devices WHERE client_id = ? AND fingerprint = ?`, clientID, fingerprint))
 }
 
 func removed(res sql.Result, err error) (int, error) {

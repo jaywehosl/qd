@@ -22,8 +22,8 @@ android {
         applicationId = "ru.qd.client"
         minSdk = 33
         targetSdk = 35
-        versionCode = 44
-        versionName = "0.4.5"
+        versionCode = 45
+        versionName = "0.4.6"
         ndk {
             abiFilters += "arm64-v8a"
         }

@@ -3,18 +3,18 @@ package store
 import (
 	"database/sql"
 	"errors"
-	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
 
 	"github.com/jaywehosl/qd/internal/blocklist"
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/netstate"
 )
 
 var ErrNotFound = errors.New("store: no such row")
 
-var ErrExitEntrypoint = errors.New("an exit node's entrypoint cannot be given to a group: clients would be handed its address and authorized on it")
+var ErrExitEntrypoint = fault.New(fault.ExitEntry, "an exit node's entrypoint cannot be given to a group: clients would be handed its address and authorized on it")
 
 func (d *DB) SelfNode(want netstate.Node, address string, now int64) (netstate.Node, error) {
 	rows, err := d.Nodes()
@@ -91,10 +91,10 @@ const DefaultPort = 51820
 
 func (d *DB) Nodes() ([]netstate.Node, error) {
 	out := []netstate.Node{}
-	err := scan(d.sql, `SELECT id, tag, address, port, role, enable, uuid, dns_primary, dns_secondary, authority, cert_path, key_path, nat_slot FROM nodes ORDER BY id`,
+	err := scan(d.query(), `SELECT `+d.identityColumn()+`, id, tag, address, port, role, enable, uuid, dns_primary, dns_secondary, authority, cert_path, key_path, nat_slot FROM nodes ORDER BY id`,
 		func(r *sql.Rows) error {
 			var n netstate.Node
-			if err := r.Scan(&n.ID, &n.Tag, &n.Address, &n.Port, &n.Role, &n.Enable, &n.UUID,
+			if err := r.Scan(&n.UID, &n.ID, &n.Tag, &n.Address, &n.Port, &n.Role, &n.Enable, &n.UUID,
 				&n.DNSPrimary, &n.DNSSecondary, &n.Authority, &n.CertPath, &n.KeyPath, &n.NATSlot); err != nil {
 				return err
 			}
@@ -133,8 +133,47 @@ func (d *DB) nameNode(n netstate.Node) netstate.Node {
 	return n
 }
 
+func (d *DB) SavePanelNode(n netstate.Node, now int64) (int, error) {
+	var id int
+	err := d.transact(func(local *DB) error {
+		var e error
+		id, e = local.savePanelNode(n, now)
+		return e
+	})
+	return id, err
+}
+
+func (local *DB) savePanelNode(n netstate.Node, now int64) (int, error) {
+	tx := local.tx
+	n.Authority = n.TLSAuthority()
+	if n.ID > 0 {
+		var uid string
+		if err := tx.QueryRow("SELECT uid FROM nodes WHERE id=?", n.ID).Scan(&uid); err != nil {
+			return 0, ErrNotFound
+		}
+		if n.UID != uid {
+			return 0, fault.New(fault.Identity, "node identity changed")
+		}
+	}
+	n = local.nameNode(n)
+	id, err := local.saveNamedNode(n, now)
+	if err != nil {
+		return 0, err
+	}
+	if n.ID == 0 {
+		_, err = local.SaveEntrypoint(netstate.Entrypoint{UID: legacyID(n.UID, "initial-entrypoint", 0, ""), NodeID: id, Port: n.Port, Remark: n.Tag, Enable: true}, now)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return id, nil
+}
+
 func (d *DB) SaveNode(n netstate.Node, now int64) (int, error) {
-	n = d.nameNode(n)
+	return d.saveNamedNode(d.nameNode(n), now)
+}
+
+func (d *DB) saveNamedNode(n netstate.Node, now int64) (int, error) {
 	slot, err := d.slotFor(n)
 	if err != nil {
 		return 0, err
@@ -142,10 +181,10 @@ func (d *DB) SaveNode(n netstate.Node, now int64) (int, error) {
 	n.NATSlot = slot
 
 	if n.ID == 0 {
-		res, err := d.sql.Exec(
-			`INSERT INTO nodes (tag, address, port, role, enable, uuid, dns_primary, dns_secondary, authority, cert_path, key_path, nat_slot, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			n.Tag, n.Address, n.Port, string(n.Role), n.Enable, n.UUID,
+		res, err := d.query().Exec(
+			`INSERT INTO nodes (uid, tag, address, port, role, enable, uuid, dns_primary, dns_secondary, authority, cert_path, key_path, nat_slot, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			identity(n.UID), n.Tag, n.Address, n.Port, string(n.Role), n.Enable, n.UUID,
 			n.DNSPrimary, n.DNSSecondary, n.Authority, n.CertPath, n.KeyPath, n.NATSlot, now)
 		if err != nil {
 			return 0, err
@@ -154,11 +193,12 @@ func (d *DB) SaveNode(n netstate.Node, now int64) (int, error) {
 		return int(id), err
 	}
 
-	res, err := d.sql.Exec(
+	res, err := d.query().Exec(
 		`UPDATE nodes SET tag = ?, address = ?, port = ?, role = ?, enable = ?, uuid = ?,
-		        dns_primary = ?, dns_secondary = ?, authority = ?, cert_path = ?, key_path = ?, nat_slot = ? WHERE id = ?`,
+		        dns_primary = ?, dns_secondary = ?, authority = ?, cert_path = ?, key_path = ?, nat_slot = ?,
+		        retired = CASE WHEN ? THEN 0 ELSE retired END, retirement_ref = CASE WHEN ? THEN '' ELSE retirement_ref END WHERE id = ?`,
 		n.Tag, n.Address, n.Port, string(n.Role), n.Enable, n.UUID,
-		n.DNSPrimary, n.DNSSecondary, n.Authority, n.CertPath, n.KeyPath, n.NATSlot, n.ID)
+		n.DNSPrimary, n.DNSSecondary, n.Authority, n.CertPath, n.KeyPath, n.NATSlot, n.Enable, n.Enable, n.ID)
 	if err != nil {
 		return 0, err
 	}
@@ -167,25 +207,27 @@ func (d *DB) SaveNode(n netstate.Node, now int64) (int, error) {
 			return 0, err
 		}
 	}
-	d.alignEntrypoints(n, now)
-	return n.ID, nil
+	return n.ID, d.alignEntrypoints(n, now)
 }
 
-func (d *DB) alignEntrypoints(n netstate.Node, now int64) {
+func (d *DB) alignEntrypoints(n netstate.Node, now int64) error {
 	if n.ID == 0 || n.Port <= 0 {
-		return
+		return nil
 	}
 	held, err := d.Entrypoints()
 	if err != nil {
-		return
+		return err
 	}
 	for _, e := range held {
 		if e.NodeID != n.ID || (e.Port == n.Port && e.Remark == n.Tag) {
 			continue
 		}
 		e.Port, e.Remark = n.Port, n.Tag
-		d.SaveEntrypoint(e, now)
+		if _, err := d.SaveEntrypoint(e, now); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (d *DB) InsertNodeAt(n netstate.Node, now int64) error {
@@ -194,20 +236,20 @@ func (d *DB) InsertNodeAt(n netstate.Node, now int64) error {
 		return err
 	}
 	n.NATSlot = slot
-	_, err = d.sql.Exec(
-		`INSERT INTO nodes (id, tag, address, port, role, enable, uuid, dns_primary, dns_secondary, authority, cert_path, key_path, nat_slot, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		n.ID, n.Tag, n.Address, n.Port, string(n.Role), n.Enable, n.UUID,
+	_, err = d.query().Exec(
+		`INSERT INTO nodes (uid, id, tag, address, port, role, enable, uuid, dns_primary, dns_secondary, authority, cert_path, key_path, nat_slot, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		identity(n.UID), n.ID, n.Tag, n.Address, n.Port, string(n.Role), n.Enable, n.UUID,
 		n.DNSPrimary, n.DNSSecondary, n.Authority, n.CertPath, n.KeyPath, n.NATSlot, now)
 	return err
 }
 
 func (d *DB) Entrypoints() ([]netstate.Entrypoint, error) {
 	out := []netstate.Entrypoint{}
-	err := scan(d.sql, `SELECT id, node_id, port, remark, enable FROM entrypoints ORDER BY id`,
+	err := scan(d.query(), `SELECT `+d.identityColumn()+`, id, node_id, port, remark, enable FROM entrypoints ORDER BY id`,
 		func(r *sql.Rows) error {
 			var e netstate.Entrypoint
-			if err := r.Scan(&e.ID, &e.NodeID, &e.Port, &e.Remark, &e.Enable); err != nil {
+			if err := r.Scan(&e.UID, &e.ID, &e.NodeID, &e.Port, &e.Remark, &e.Enable); err != nil {
 				return err
 			}
 			out = append(out, e)
@@ -218,10 +260,10 @@ func (d *DB) Entrypoints() ([]netstate.Entrypoint, error) {
 
 func (d *DB) SaveEntrypoint(e netstate.Entrypoint, now int64) (int, error) {
 	if e.ID == 0 {
-		res, err := d.sql.Exec(
-			`INSERT INTO entrypoints (node_id, port, remark, enable, created_at)
-			 VALUES (?, ?, ?, ?, ?)`,
-			e.NodeID, e.Port, e.Remark, e.Enable, now)
+		res, err := d.query().Exec(
+			`INSERT INTO entrypoints (uid, node_id, port, remark, enable, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+			identity(e.UID), e.NodeID, e.Port, e.Remark, e.Enable, now)
 		if err != nil {
 			return 0, err
 		}
@@ -229,7 +271,7 @@ func (d *DB) SaveEntrypoint(e netstate.Entrypoint, now int64) (int, error) {
 		return int(id), err
 	}
 
-	res, err := d.sql.Exec(
+	res, err := d.query().Exec(
 		`UPDATE entrypoints SET node_id = ?, port = ?, remark = ?, enable = ? WHERE id = ?`,
 		e.NodeID, e.Port, e.Remark, e.Enable, e.ID)
 	if err != nil {
@@ -243,10 +285,10 @@ func (d *DB) SaveEntrypoint(e netstate.Entrypoint, now int64) (int, error) {
 
 func (d *DB) Clients() ([]netstate.Client, error) {
 	out := []netstate.Client{}
-	err := scan(d.sql, `SELECT id, tag, uuid, COALESCE(group_id, 0), enable, expiry_at, comment, admin, device_limit, allow_exit, created_at FROM clients ORDER BY id`,
+	err := scan(d.query(), `SELECT `+d.identityColumn()+`, id, tag, uuid, COALESCE(group_id, 0), enable, expiry_at, comment, admin, device_limit, allow_exit, created_at FROM clients ORDER BY id`,
 		func(r *sql.Rows) error {
 			var c netstate.Client
-			if err := r.Scan(&c.ID, &c.Tag, &c.UUID, &c.GroupID, &c.Enable, &c.ExpiryAt, &c.Comment, &c.Admin, &c.DeviceLimit, &c.AllowExit, &c.CreatedAt); err != nil {
+			if err := r.Scan(&c.UID, &c.ID, &c.Tag, &c.UUID, &c.GroupID, &c.Enable, &c.ExpiryAt, &c.Comment, &c.Admin, &c.DeviceLimit, &c.AllowExit, &c.CreatedAt); err != nil {
 				return err
 			}
 			out = append(out, c)
@@ -262,10 +304,10 @@ func (d *DB) SaveClient(c netstate.Client, now int64) (int, error) {
 	}
 
 	if c.ID == 0 {
-		res, err := d.sql.Exec(
-			`INSERT INTO clients (tag, uuid, group_id, enable, expiry_at, comment, admin, device_limit, allow_exit, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			c.Tag, c.UUID, group, c.Enable, c.ExpiryAt, c.Comment, c.Admin, c.DeviceLimit, c.AllowExit, now)
+		res, err := d.query().Exec(
+			`INSERT INTO clients (uid, tag, uuid, group_id, enable, expiry_at, comment, admin, device_limit, allow_exit, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			identity(c.UID), c.Tag, c.UUID, group, c.Enable, c.ExpiryAt, c.Comment, c.Admin, c.DeviceLimit, c.AllowExit, now)
 		if err != nil {
 			return 0, err
 		}
@@ -273,7 +315,7 @@ func (d *DB) SaveClient(c netstate.Client, now int64) (int, error) {
 		return int(id), err
 	}
 
-	res, err := d.sql.Exec(
+	res, err := d.query().Exec(
 		`UPDATE clients SET tag = ?, uuid = CASE WHEN ? = '' THEN uuid ELSE ? END,
 		        group_id = ?, enable = ?, expiry_at = ?, comment = ?, admin = ?, device_limit = ?, allow_exit = ?
 		  WHERE id = ?`,
@@ -289,10 +331,10 @@ func (d *DB) SaveClient(c netstate.Client, now int64) (int, error) {
 
 func (d *DB) Groups() ([]netstate.Group, error) {
 	out := []netstate.Group{}
-	err := scan(d.sql, `SELECT id, tag, allow_exit, device_limit, allow_dev, allow_core FROM groups ORDER BY id`,
+	err := scan(d.query(), `SELECT `+d.identityColumn()+`, id, tag, allow_exit, device_limit, allow_dev, allow_core FROM groups ORDER BY id`,
 		func(r *sql.Rows) error {
 			var g netstate.Group
-			if err := r.Scan(&g.ID, &g.Tag, &g.AllowExit, &g.DeviceLimit, &g.AllowDev, &g.AllowCore); err != nil {
+			if err := r.Scan(&g.UID, &g.ID, &g.Tag, &g.AllowExit, &g.DeviceLimit, &g.AllowDev, &g.AllowCore); err != nil {
 				return err
 			}
 			out = append(out, g)
@@ -303,7 +345,7 @@ func (d *DB) Groups() ([]netstate.Group, error) {
 	}
 
 	members := map[int][]int{}
-	if err := scan(d.sql, `SELECT group_id, entrypoint_id FROM group_entrypoints ORDER BY group_id, entrypoint_id`,
+	if err := scan(d.query(), `SELECT group_id, entrypoint_id FROM group_entrypoints ORDER BY group_id, entrypoint_id`,
 		func(r *sql.Rows) error {
 			var group, entry int
 			if err := r.Scan(&group, &entry); err != nil {
@@ -325,17 +367,22 @@ func (d *DB) Groups() ([]netstate.Group, error) {
 }
 
 func (d *DB) SaveGroup(g netstate.Group, now int64) (int, error) {
-	tx, err := d.sql.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
+	var id int
+	err := d.transact(func(local *DB) error {
+		var e error
+		id, e = local.saveGroup(g, now)
+		return e
+	})
+	return id, err
+}
 
+func (d *DB) saveGroup(g netstate.Group, now int64) (int, error) {
+	tx := d.tx
 	id := g.ID
 	if id == 0 {
 		res, err := tx.Exec(
-			`INSERT INTO groups (tag, allow_exit, device_limit, allow_dev, allow_core, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-			g.Tag, g.AllowExit, g.DeviceLimit, g.AllowDev, g.AllowCore, now)
+			`INSERT INTO groups (uid, tag, allow_exit, device_limit, allow_dev, allow_core, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			identity(g.UID), g.Tag, g.AllowExit, g.DeviceLimit, g.AllowDev, g.AllowCore, now)
 		if err != nil {
 			return 0, err
 		}
@@ -371,7 +418,7 @@ func (d *DB) SaveGroup(g netstate.Group, now int64) (int, error) {
 			return 0, err
 		}
 	}
-	return id, tx.Commit()
+	return id, nil
 }
 
 type NetworkSettings struct {
@@ -404,6 +451,33 @@ type NetworkSettings struct {
 	ClientReleases   string `json:"clientReleases"`
 }
 
+func RestartFields(was, now NetworkSettings) string {
+	moved := []string{}
+	for _, item := range []struct {
+		name string
+		same bool
+	}{
+		{"stats_seconds", was.StatsSeconds == now.StatsSeconds},
+		{"pool", was.Pool == now.Pool},
+		{"brutal_mbit", was.BrutalMbit == now.BrutalMbit},
+		{"bbr_profile", was.BBRProfile == now.BBRProfile},
+		{"ipv6", was.IPv6 == now.IPv6},
+		{"socket_buffer", was.SocketBuffer == now.SocketBuffer},
+		{"max_streams", was.MaxStreams == now.MaxStreams},
+		{"stream_window", was.StreamWindow == now.StreamWindow},
+		{"max_stream_window", was.MaxStreamWindow == now.MaxStreamWindow},
+		{"conn_window", was.ConnWindow == now.ConnWindow},
+		{"max_conn_window", was.MaxConnWindow == now.MaxConnWindow},
+		{"idle_seconds", was.IdleSeconds == now.IdleSeconds},
+		{"keepalive_seconds", was.KeepAliveSeconds == now.KeepAliveSeconds},
+	} {
+		if !item.same {
+			moved = append(moved, item.name)
+		}
+	}
+	return strings.Join(moved, ", ")
+}
+
 func defaultNetworkSettings() NetworkSettings {
 	return NetworkSettings{
 		RefreshMinutes:   480,
@@ -429,9 +503,28 @@ func defaultNetworkSettings() NetworkSettings {
 	}
 }
 
+func (d *DB) migrateWindows() error {
+	return d.transact(func(local *DB) error {
+		var version int
+		if err := local.tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 0 {
+			return err
+		}
+		s, err := local.NetworkSettings()
+		if err != nil {
+			return err
+		}
+		if _, err = local.tx.Exec(`UPDATE network SET stream_window=?, max_stream_window=?, conn_window=?, max_conn_window=? WHERE id=1`,
+			s.StreamWindow, s.MaxStreamWindow, s.ConnWindow, s.MaxConnWindow); err != nil {
+			return err
+		}
+		_, err = local.tx.Exec("PRAGMA user_version=1")
+		return err
+	})
+}
+
 func (d *DB) NetworkSettings() (NetworkSettings, error) {
 	out := defaultNetworkSettings()
-	err := d.sql.QueryRow(
+	err := d.query().QueryRow(
 		`SELECT refresh_minutes, dns_primary, dns_secondary, dns_cache, dns_min_ttl,
 		        dns_max_ttl, dns_stale, mtu, stats_seconds, pool, brutal_mbit, bbr_profile,
 		        max_streams, stream_window, max_stream_window, conn_window, max_conn_window,
@@ -446,6 +539,16 @@ func (d *DB) NetworkSettings() (NetworkSettings, error) {
 		&out.ClientVersion, &out.ClientReleases, &out.IPv6)
 	if errors.Is(err, sql.ErrNoRows) {
 		return defaultNetworkSettings(), nil
+	}
+	if err == nil && out.MaxStreamWindow == 6144 &&
+		(out.StreamWindow == 2048 && out.ConnWindow == 3072 && out.MaxConnWindow == 15360 ||
+			out.StreamWindow == 512 && out.ConnWindow == 98304 && out.MaxConnWindow == 98304) {
+		var version int
+		if err = d.query().QueryRow("PRAGMA user_version").Scan(&version); err == nil && version == 0 {
+			defaults := defaultNetworkSettings()
+			out.StreamWindow, out.MaxStreamWindow = defaults.StreamWindow, defaults.MaxStreamWindow
+			out.ConnWindow, out.MaxConnWindow = defaults.ConnWindow, defaults.MaxConnWindow
+		}
 	}
 	return out.sane(), err
 }
@@ -494,11 +597,6 @@ func (s NetworkSettings) sane() NetworkSettings {
 	}
 	if s.MaxStreams < 16 {
 		s.MaxStreams = fallback.MaxStreams
-	}
-	untouched := s.StreamWindow == 2048 && s.ConnWindow == 3072 && s.MaxConnWindow == 15360
-	untouched = untouched || (s.StreamWindow == 512 && s.ConnWindow == 98304 && s.MaxConnWindow == 98304)
-	if untouched && s.MaxStreamWindow == 6144 {
-		s.StreamWindow, s.MaxStreamWindow, s.ConnWindow, s.MaxConnWindow = fallback.StreamWindow, fallback.MaxStreamWindow, fallback.ConnWindow, fallback.MaxConnWindow
 	}
 	if s.StreamWindow < 64 {
 		s.StreamWindow = fallback.StreamWindow
@@ -551,15 +649,38 @@ func HostName(name string) bool {
 	return true
 }
 
+func (s NetworkSettings) validateEdit() error {
+	switch {
+	case s.DNSMinTTL > s.DNSMaxTTL:
+		return fault.Errorf(fault.DNSRange, "dnsMinTtl exceeds dnsMaxTtl")
+	case s.StreamWindow > s.MaxStreamWindow:
+		return fault.Errorf(fault.StreamRange, "streamWindowKb exceeds maxStreamWindowKb")
+	case s.ConnWindow > s.MaxConnWindow:
+		return fault.Errorf(fault.ConnRange, "connWindowKb exceeds maxConnWindowKb")
+	case s.KeepAliveSeconds >= s.IdleSeconds:
+		return fault.Errorf(fault.IdleRange, "keepAliveSeconds must be less than idleSeconds")
+	case strings.TrimSpace(s.DNSPrimary) == "" && strings.TrimSpace(s.DNSSecondary) == "":
+		return fault.Errorf(fault.MissingDNS, "at least one DNS server is required")
+	case strings.TrimSpace(s.Pool) == "":
+		return fault.Errorf(fault.MissingPool, "address pool is required")
+	}
+	effective := s.sane()
+	s.ECHName, s.ClientVersion = effective.ECHName, effective.ClientVersion
+	if s != effective {
+		return fault.Errorf(fault.Settings, "network setting outside the supported range")
+	}
+	return nil
+}
+
 func (d *DB) SaveNetworkSettings(s NetworkSettings) error {
 	s = s.sane()
 	if s.ECHName != "" && !HostName(s.ECHName) {
-		return fmt.Errorf("ECH public name %q is not a host name like example.com", s.ECHName)
+		return fault.Errorf(fault.ECH, "ECH public name %q is not a host name like example.com", s.ECHName)
 	}
 	if s.ClientVersion != "" && !slices.Contains(strings.Split(s.ClientReleases, "\n"), s.ClientVersion) {
-		return fmt.Errorf("client version %q is not among the known releases", s.ClientVersion)
+		return fault.Errorf(fault.Version, "client version %q is not among the known releases", s.ClientVersion)
 	}
-	res, err := d.sql.Exec(
+	res, err := d.query().Exec(
 		`UPDATE network SET refresh_minutes = ?, dns_primary = ?, dns_secondary = ?,
 		        dns_cache = ?, dns_min_ttl = ?, dns_max_ttl = ?, dns_stale = ?,
 		        mtu = ?, stats_seconds = ?,
@@ -584,6 +705,7 @@ func (d *DB) SaveNetworkSettings(s NetworkSettings) error {
 }
 
 type DNSRecord struct {
+	UID     string `json:"uid,omitempty"`
 	ID      int    `json:"id"`
 	Suffix  string `json:"suffix"`
 	V4      string `json:"v4"`
@@ -595,10 +717,10 @@ type DNSRecord struct {
 
 func (d *DB) DNSRecords() ([]DNSRecord, error) {
 	out := []DNSRecord{}
-	err := scan(d.sql, `SELECT id, suffix, v4, v6, comment, enable, allow FROM dns_records ORDER BY suffix`,
+	err := scan(d.query(), `SELECT `+d.identityColumn()+`, id, suffix, v4, v6, comment, enable, allow FROM dns_records ORDER BY suffix`,
 		func(r *sql.Rows) error {
 			var rec DNSRecord
-			if err := r.Scan(&rec.ID, &rec.Suffix, &rec.V4, &rec.V6, &rec.Comment, &rec.Enable, &rec.Allow); err != nil {
+			if err := r.Scan(&rec.UID, &rec.ID, &rec.Suffix, &rec.V4, &rec.V6, &rec.Comment, &rec.Enable, &rec.Allow); err != nil {
 				return err
 			}
 			out = append(out, rec)
@@ -607,7 +729,7 @@ func (d *DB) DNSRecords() ([]DNSRecord, error) {
 	return out, err
 }
 
-var ErrEmptyRecord = errors.New("a record needs a name and at least one address")
+var ErrEmptyRecord = fault.New(fault.EmptyDNS, "a record needs a name and at least one address")
 
 func (d *DB) SaveDNSRecord(rec DNSRecord) (int, error) {
 	rec.Suffix = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rec.Suffix), "*.")))
@@ -622,18 +744,18 @@ func (d *DB) SaveDNSRecord(rec DNSRecord) (int, error) {
 	if rec.V4 != "" {
 		addr, err := netip.ParseAddr(rec.V4)
 		if err != nil || !addr.Is4() {
-			return 0, fmt.Errorf("%q is not an ipv4 address", rec.V4)
+			return 0, fault.Errorf(fault.BadAddress, "%q is not an ipv4 address", rec.V4)
 		}
 	}
 	if rec.V6 != "" {
 		addr, err := netip.ParseAddr(rec.V6)
 		if err != nil || addr.Is4() {
-			return 0, fmt.Errorf("%q is not an ipv6 address", rec.V6)
+			return 0, fault.Errorf(fault.BadAddress, "%q is not an ipv6 address", rec.V6)
 		}
 	}
 
 	if rec.ID > 0 {
-		res, err := d.sql.Exec(
+		res, err := d.query().Exec(
 			`UPDATE dns_records SET suffix = ?, v4 = ?, v6 = ?, comment = ?, enable = ?, allow = ? WHERE id = ?`,
 			rec.Suffix, rec.V4, rec.V6, rec.Comment, rec.Enable, rec.Allow, rec.ID)
 		if err != nil {
@@ -645,20 +767,14 @@ func (d *DB) SaveDNSRecord(rec DNSRecord) (int, error) {
 		return rec.ID, nil
 	}
 
-	res, err := d.sql.Exec(
-		`INSERT INTO dns_records (suffix, v4, v6, comment, enable, allow) VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(suffix) DO UPDATE SET v4 = excluded.v4, v6 = excluded.v6,
-		        comment = excluded.comment, enable = excluded.enable, allow = excluded.allow`,
-		rec.Suffix, rec.V4, rec.V6, rec.Comment, rec.Enable, rec.Allow)
-	if err != nil {
-		return 0, err
+	err := d.query().QueryRow(
+		`INSERT INTO dns_records (id,uid, suffix, v4, v6, comment, enable, allow) VALUES ((SELECT COALESCE(MAX(id),0)+1 FROM dns_records),?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(suffix) DO NOTHING RETURNING id`,
+		identity(rec.UID), rec.Suffix, rec.V4, rec.V6, rec.Comment, rec.Enable, rec.Allow).Scan(&rec.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fault.Errorf(fault.DuplicateDNS, "DNS record for %s already exists", rec.Suffix)
 	}
-	id, err := res.LastInsertId()
-	if err != nil || id == 0 {
-		err = d.sql.QueryRow(`SELECT id FROM dns_records WHERE suffix = ?`, rec.Suffix).Scan(&rec.ID)
-		return rec.ID, err
-	}
-	return int(id), nil
+	return rec.ID, err
 }
 
 func (d *DB) settle(held, want netstate.Node, now int64) (netstate.Node, error) {
@@ -688,7 +804,7 @@ func (d *DB) settle(held, want netstate.Node, now int64) (netstate.Node, error) 
 }
 
 func (d *DB) deleteRow(table string, id int) error {
-	res, err := d.sql.Exec(`DELETE FROM `+table+` WHERE id = ?`, id)
+	res, err := d.query().Exec(`DELETE FROM `+table+` WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
@@ -702,13 +818,25 @@ func (d *DB) DeleteNode(id int) error { return d.deleteRow("nodes", id) }
 
 func (d *DB) DeleteEntrypoint(id int) error { return d.deleteRow("entrypoints", id) }
 
-func (d *DB) DeleteClient(id int) error { return d.deleteRow("clients", id) }
+func (d *DB) DeleteClient(id int) error {
+	return d.transact(func(local *DB) error {
+		if err := local.deleteRow("clients", id); err != nil {
+			return err
+		}
+		for _, table := range localTables {
+			if _, err := local.tx.Exec("DELETE FROM "+table+" WHERE client_id=?", id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
 
 func (d *DB) DeleteGroup(id int) error { return d.deleteRow("groups", id) }
 
 func (d *DB) DeleteDNSRecord(id int) error { return d.deleteRow("dns_records", id) }
 
-var ErrNoNATSlot = fmt.Errorf("every one of the %d address slots for IPv6-only sites is taken", netstate.NATSlots)
+var ErrNoNATSlot = fault.Errorf(fault.NoSlot, "every one of the %d address slots for IPv6-only sites is taken", netstate.NATSlots)
 
 func (d *DB) slotFor(n netstate.Node) (int, error) {
 	rows, err := d.Nodes()
@@ -756,7 +884,7 @@ func (d *DB) settleSlots() {
 		for slot := 0; slot < netstate.NATSlots; slot++ {
 			if !used[slot] {
 				used[slot] = true
-				d.sql.Exec(`UPDATE nodes SET nat_slot = ? WHERE id = ?`, slot, n.ID)
+				d.query().Exec(`UPDATE nodes SET nat_slot = ? WHERE id = ?`, slot, n.ID)
 				break
 			}
 		}

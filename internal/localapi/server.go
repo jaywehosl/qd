@@ -243,15 +243,16 @@ func (s *Server) servePage(w http.ResponseWriter) {
 }
 
 func (s *Server) authorised(r *http.Request) bool {
-	s.mu.RLock()
-	token := s.token
-	allowed := s.origins
-	s.mu.RUnlock()
-
-	if origin := r.Header.Get("Origin"); origin != "" && !allowed[origin] {
+	if origin := r.Header.Get("Origin"); origin != "" && !s.allowed(origin) {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(r.Header.Get(tokenHeader)), []byte(token)) == 1
+	return s.holds(r.Header.Get(tokenHeader))
+}
+
+func (s *Server) allowed(origin string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.origins[origin]
 }
 
 func (s *Server) holds(given string) bool {

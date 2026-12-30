@@ -28,12 +28,13 @@ type nodeConfig struct {
 	ECH       string
 	NAT       string
 
-	ID      int
-	UUID    string
-	Tag     string
-	Role    string
-	Address string
-	Port    int
+	ID           int
+	UUID         string
+	BootstrapUID string
+	Tag          string
+	Role         string
+	Address      string
+	Port         int
 }
 
 func readConfig(path string) (nodeConfig, error) {
@@ -80,6 +81,8 @@ func readConfig(path string) (nodeConfig, error) {
 			cfg.ID, _ = strconv.Atoi(value)
 		case "uuid":
 			cfg.UUID = value
+		case "bootstrap_uid":
+			cfg.BootstrapUID = value
 		case "tag":
 			cfg.Tag = value
 		case "role":
@@ -134,6 +137,7 @@ func writeConfig(path string, cfg nodeConfig) error {
 		{"db", cfg.DB},
 		{"id", strconv.Itoa(cfg.ID)},
 		{"uuid", cfg.UUID},
+		{"bootstrap_uid", cfg.BootstrapUID},
 		{"tag", cfg.Tag},
 		{"role", cfg.Role},
 		{"address", cfg.Address},

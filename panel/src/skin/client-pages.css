@@ -541,6 +541,33 @@ html.in-phone .cset-check { font-size: var(--size-note); }
 .cset-link__text { flex: 1; min-width: 0; }
 .cset-link__go { flex: 0 0 auto; font-size: 11px; color: var(--text); }
 
+.iface-report {
+  display: grid;
+  gap: var(--step-3);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.iface-report section {
+  padding: var(--step-3);
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+.iface-report :is(p, dl, dd) { margin: 0; }
+.iface-report :is(small, p) { color: var(--text); font-size: var(--size-note); line-height: 1.45; }
+.iface-report small { display: block; margin-top: 3px; }
+.iface-report :is(header, .iface-row) {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--step-3);
+}
+.iface-report :is(dd, strong) { color: var(--bold); }
+.iface-report dd { text-align: end; flex-shrink: 0; }
+.iface-report dl { display: grid; gap: var(--step-2); margin-top: var(--step-3); }
+.iface-report .ms-error { margin-top: var(--step-2); }
+.iface-actions { display: flex; flex-wrap: wrap; gap: var(--step-2); justify-content: flex-end; width: 100%; }
+.iface-actions .ds-btn { white-space: normal; height: auto; min-height: 40px; }
+
 .rt-head,
 .rl-head { display: flex; align-items: center; gap: var(--step-2); }
 
@@ -645,7 +672,6 @@ html.turning .client-shell > .notif-bar *,
 html.turning .client-shell > .metrics-bar * { transition: none !important; }
 
 html.in-phone { --nav-h: 60px; }
-html.in-phone body::before { display: none; }
 
 html.in-phone .client-shell > .topbar-shell {
   border-radius: var(--radius-card);

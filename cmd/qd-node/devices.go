@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/netstate"
 	"github.com/jaywehosl/qd/internal/qsrv"
 	"github.com/jaywehosl/qd/internal/store"
@@ -63,30 +64,30 @@ func (state *controlState) seatFree(grant qsrv.Grant, device string) bool {
 	return true
 }
 
-func (state *controlState) admit(client netstate.Client, group *netstate.Group, claim deviceClaim) string {
+func (state *controlState) admit(client netstate.Client, group *netstate.Group, claim deviceClaim) error {
 	if claim.Fingerprint == "" {
-		return ""
+		return nil
 	}
 
 	known, seen, err := state.data().Device(client.ID, claim.Fingerprint)
 	if err != nil {
-		return ""
+		return nil
 	}
 	if seen && known.Blocked {
-		return "this device has been blocked by the administrator"
+		return fault.New(fault.Blocked, "this device has been blocked by the administrator")
 	}
 
 	if !seen {
 		if limit := deviceLimit(client, group); limit > 0 {
 			count, err := state.data().CountDevices(client.ID)
 			if err == nil && count >= limit {
-				return "this subscription already uses its allowance of devices"
+				return fault.New(fault.DeviceLimit, "this subscription already uses its allowance of devices")
 			}
 		}
 	}
 
 	state.data().RecordDevice(client.ID, state.id, claim.device(), time.Now().UnixMilli())
-	return ""
+	return nil
 }
 
 func deviceLimit(client netstate.Client, group *netstate.Group) int {

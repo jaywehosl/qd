@@ -2,6 +2,7 @@ import { useCallback } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { HttpUtil } from '@/utils';
+import { ClientFault } from '@/lib/notice';
 import { parseMsg } from '@/utils/zodValidate';
 import {
   ClientStateSchema,
@@ -40,6 +41,9 @@ export function useClientState() {
     const msg = body === undefined
       ? await HttpUtil.post(path)
       : await HttpUtil.post(path, body, JSON_HEADERS);
+    if (!msg.success && path === '/client/api/import' && (msg.code === 'C212' || msg.code === 'C213')) {
+      throw new ClientFault(msg.msg);
+    }
     if (!msg?.success) return null;
     const parsed = parseMsg(msg, ClientStateSchema, path).obj ?? null;
     put(parsed);

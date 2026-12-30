@@ -16,7 +16,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -42,6 +41,9 @@ func main() {
 
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	doInit := flag.Bool("init", false, "write a first-node database and exit")
+	migrateOut := flag.String("migrate-out", "", "export a live node to a new SQLite file")
+	migrateIn := flag.String("migrate-in", "", "preview a node move from a SQLite file")
+	confirmMove := flag.String("confirm-migration", "", "apply the preview on an empty destination")
 
 	wantHelp := flag.Bool("help", false, "what this node can be asked to do")
 	helpInit := flag.Bool("help-init", false, "arguments of -init")
@@ -51,7 +53,10 @@ func main() {
 	addAdmin := flag.String("admin-add", "", "add an administrator and print its link")
 	addAdminGroup := flag.String("admin-group", "", "-admin-add: group for the new administrator, empty = the first one")
 	certHook := flag.Bool("cert-hook", false, "rewrite the certbot renewal hook")
+	checkRetired := flag.Bool("check-retired", false, "verify a retirement receipt on this installation")
 	var opts initOptions
+	flag.BoolVar(&opts.joinStdin, "join-stdin", false, "-init: read the joining credentials and temporary identity from stdin")
+	flag.BoolVar(&opts.firstStdin, "first-stdin", false, "-init: read first node credentials from stdin")
 	flag.StringVar(&opts.networkKey, "key", "", "-init: network key to join, empty = mint one and start a network")
 	flag.IntVar(&opts.port, "port", store.DefaultPort, "-init: udp port this node answers on")
 	flag.StringVar(&opts.address, "address", "", "-init: address clients dial, empty = autodetect")
@@ -73,7 +78,19 @@ func main() {
 	flag.IntVar(&opts.dnsMaxTTL, "dns-max-ttl", 3600, "-init: upper ttl bound, seconds")
 	flag.IntVar(&opts.dnsStale, "dns-stale", 60, "-init: serve-stale window, seconds")
 	flag.Parse()
+	if *checkRetired {
+		if !verifyRetirement() {
+			fatal("retirement receipt does not match this installation")
+		}
+		return
+	}
 
+	if migrationRequested() {
+		if err := migrateNode(*dbPath, *confFlag, *migrateOut, *migrateIn, *confirmMove, opts); err != nil {
+			fatal("migration: %v", err)
+		}
+		return
+	}
 	if *showVersion {
 		fmt.Println(version)
 		return
@@ -159,6 +176,14 @@ func main() {
 		fatal("database: %v", err)
 	}
 	defer db.Close()
+	if pending, err := db.Pending(); err != nil {
+		fatal("restore journal: %v", err)
+	} else if pending != nil {
+		if _, err := db.Resolve(pending.ID, "", false); err != nil {
+			fatal("restore recovery: %v", err)
+		}
+		fmt.Println("database   reverted an unconfirmed restore after restart")
+	}
 
 	now := time.Now().UnixMilli()
 
@@ -188,14 +213,7 @@ func main() {
 	}
 	copy(netKey[:], raw)
 
-	host := self.Authority
-	if host == "" {
-		host = self.Address
-	}
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	authority := net.JoinHostPort(host, strconv.Itoa(self.Port))
+	authority := self.TLSAuthority()
 
 	certPath, keyPath := self.CertPath, self.KeyPath
 	if missing := missingFile(certPath, keyPath); missing != "" {
@@ -287,7 +305,8 @@ func main() {
 	watch := watchPresence(func() map[uint32]seen { return sampleSessions(node) })
 
 	state = &controlState{
-		tag: self.Tag, role: string(self.Role), address: self.Address, uuid: self.UUID,
+		bootstrapUID: conf.BootstrapUID,
+		tag:          self.Tag, role: string(self.Role), address: self.Address, uuid: self.UUID,
 		enable: self.Enable, key: key, id: self.ID, port: self.Port,
 		dbPath: *dbPath, started: time.Now(), shelf: shelf,
 		netKey:   &netKey,

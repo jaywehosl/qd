@@ -1,5 +1,7 @@
 package clientstate
 
+import "github.com/jaywehosl/qd/internal/fault"
+
 type Notification struct {
 	ID       int    `json:"id"`
 	Severity string `json:"severity"`
@@ -14,15 +16,35 @@ func (d *DB) Notify(severity, text string, now int64) error {
 	if severity == "info" {
 		return nil
 	}
-	if _, err := d.sql.Exec(
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if fault.Code(text).Client() {
+		result, err := tx.Exec(`UPDATE notifications SET ts=CASE WHEN read=0 THEN ? ELSE ts END
+			WHERE id=(SELECT MAX(id) FROM notifications) AND text=? AND severity=? AND ts>? AND ts<=?`, now, text, severity, now-300000, now)
+		if err != nil {
+			return err
+		}
+		if n, e := result.RowsAffected(); e != nil {
+			return e
+		} else if n > 0 {
+			return tx.Commit()
+		}
+	}
+	if _, err := tx.Exec(
 		`INSERT INTO notifications (severity, text, ts, read) VALUES (?, ?, ?, 0)`,
 		severity, text, now); err != nil {
 		return err
 	}
-	_, err := d.sql.Exec(
+	_, err = tx.Exec(
 		`DELETE FROM notifications WHERE severity = 'info' OR id NOT IN (
 			SELECT id FROM notifications WHERE severity != 'info' ORDER BY id DESC LIMIT ?)`, notificationCap)
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (d *DB) Notifications() ([]Notification, int, error) {

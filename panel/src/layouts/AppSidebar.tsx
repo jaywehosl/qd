@@ -4,6 +4,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
   BellOutlined,
+  CloudServerOutlined,
   CrownOutlined,
 } from '@ant-design/icons';
 import { Button } from '@/components/ds';
@@ -42,7 +43,7 @@ export default function AppSidebar() {
   const { isDark, isUltra, cycleTheme, follow } = useTheme();
   const navigate = useNavigate();
   const { pathname } = useLocation();
-  const { open: metricsOpen, toggle: toggleMetrics, notifyOpen, toggleNotify } = useMetricsPanel();
+  const { open: metricsOpen, toggle: toggleMetrics, notifyOpen, toggleNotify, setOpen, setNotifyOpen, setBackupOpen } = useMetricsPanel();
   const headerActions = useHeaderActions();
   const onPhone = !!phone();
 
@@ -68,9 +69,10 @@ export default function AppSidebar() {
   const navItems = tabs;
 
   const openLink = useCallback((key: string) => {
+    if (onPhone) { setOpen(false); setNotifyOpen(false); }
     setClickedKey(key);
     navigate(key, { viewTransition: true });
-  }, [navigate]);
+  }, [navigate, onPhone, setOpen, setNotifyOpen]);
 
 
 
@@ -78,12 +80,14 @@ export default function AppSidebar() {
     <header className={`antigravity-header ${metricsOpen ? 'metrics-open' : ''}`}>
       <div className="header-container">
         <div className="header-left">
-          <div className="brand-block" data-drag="off" onClick={onLogoClick} style={{ cursor: 'pointer' }} title={t('menu.dashboard')}>
+          <button type="button" className="brand-block" data-drag="off" onClick={onLogoClick}
+            aria-label={t('menu.dashboard')} aria-expanded={metricsOpen} title={t('menu.dashboard')}>
             <BrandMark
               state={link?.connected ? 'on' : link && link.nodes.reachable === 0 ? 'error' : 'off'}
               exit={!!link?.egress && link?.allowExit !== false}
             />
-          </div>
+            {onPhone && <span className="admin-overview">{t('adminSearch.overview')}</span>}
+          </button>
         </div>
 
         <div className="header-center">
@@ -97,11 +101,13 @@ export default function AppSidebar() {
                     <button
                       type="button"
                       className={`nav-menu-item ${isActive ? 'is-active' : ''}`}
+                      aria-label={tab.title}
+                      aria-current={isActive ? 'page' : undefined}
                       onPointerEnter={() => prefetchRoute(tab.key)}
                       onClick={() => openLink(tab.key)}
                     >
                       <Icon />
-                      <span>{tab.title}</span>
+                      <span>{onPhone && tab.icon === 'setting' ? t('adminSearch.settings') : tab.title}</span>
                     </button>
                   </li>
                 );
@@ -115,6 +121,7 @@ export default function AppSidebar() {
                     onClick={() => navigate('/client', { viewTransition: true })}
                   >
                     <CrownOutlined />
+                    <span>{t('adminSearch.client')}</span>
                   </button>
                 </li>
               )}
@@ -143,9 +150,16 @@ export default function AppSidebar() {
           >
             {t('client.menu.back')}
           </Button>
+          {onPhone && (
+            <button type="button" className="sidebar-theme-cycle" aria-label={t('pages.index.backupTitle')}
+              onClick={() => setBackupOpen(true)}>
+              <CloudServerOutlined />
+            </button>
+          )}
           <button
             type="button"
             className={`sidebar-theme-cycle sidebar-bell ${notifyOpen ? 'is-active' : ''}`}
+            aria-expanded={notifyOpen}
             aria-label={t('menu.notifications', { defaultValue: 'Notifications' })}
             title={t('menu.notifications', { defaultValue: 'Notifications' })}
             onClick={toggleNotify}

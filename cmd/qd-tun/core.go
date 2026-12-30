@@ -14,6 +14,8 @@ func withPage(cfg *localapi.Config) error { return nil }
 
 type adminUI struct{}
 
+func (*adminUI) WithSetup(h http.Handler, _ func(string) error) http.Handler { return h }
+
 func newAdminUI(*qdcrypt.Key, *clientstate.DB) *adminUI { return nil }
 
 func (*adminUI) SetKey(*qdcrypt.Key) {}

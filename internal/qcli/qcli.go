@@ -11,11 +11,11 @@ import (
 	"net/netip"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/ippkt"
 	"github.com/jaywehosl/qd/internal/pace"
 	"github.com/jaywehosl/qd/internal/qcli/connectdial"
@@ -148,7 +148,7 @@ func Dial(ctx context.Context, opts Options) (*Tunnel, error) {
 		}(where)
 	}
 
-	refused := []string{}
+	var refused []error
 	for i := range lanes {
 		select {
 		case <-ctx.Done():
@@ -162,7 +162,7 @@ func Dial(ctx context.Context, opts Options) (*Tunnel, error) {
 			return nil, ctx.Err()
 		case got := <-line:
 			if got.err != nil {
-				refused = append(refused, got.err.Error())
+				refused = append(refused, got.err)
 				continue
 			}
 			fmt.Printf("race     %s answered first in %d ms\n",
@@ -174,7 +174,7 @@ func Dial(ctx context.Context, opts Options) (*Tunnel, error) {
 	if len(refused) == 0 {
 		return nil, fmt.Errorf("no entrypoint answered")
 	}
-	return nil, fmt.Errorf("no entrypoint answered: %s", strings.Join(refused, "; "))
+	return nil, fmt.Errorf("no entrypoint answered: %w", fault.Attempts(refused, "; "))
 }
 
 const slowAddress = 2 * time.Second
@@ -253,7 +253,7 @@ func overTCP(ctx context.Context, opts Options, endpoint string) (*Tunnel, error
 func overRelay(ctx context.Context, opts Options, endpoint string, r Relay) (*Tunnel, error) {
 	over, err := cip.DialOver(ctx, endpoint, opts.Token, opts.Device, opts.Route, "https://"+endpoint+qsrv.AuthPath, opts.Keep, r.Via)
 	if err != nil {
-		return nil, fmt.Errorf("relay %q: %w", r.Name, err)
+		return nil, fmt.Errorf("relay %q: %w", r.Name, fault.Fallback(err, fault.Relay))
 	}
 	t, err := settle(ctx, opts, endpoint, over, true)
 	if err == nil {

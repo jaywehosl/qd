@@ -44,9 +44,13 @@ public final class Updater {
                 Intent status = new Intent(context, Status.class);
                 PendingIntent back = PendingIntent.getBroadcast(context, id, status,
                         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
-                context.getSharedPreferences(Boot.SHELF, Context.MODE_PRIVATE)
-                        .edit().putBoolean(Boot.RESUME, Core.up()).commit();
-                session.commit(back.getIntentSender());
+                Boot.remember(context, id);
+                try {
+                    session.commit(back.getIntentSender());
+                } catch (RuntimeException e) {
+                    Boot.cancel(context);
+                    throw e;
+                }
             }
             Core.say(context, "java: update handed to the package installer, session " + id);
             return true;
@@ -59,6 +63,9 @@ public final class Updater {
     public static final class Status extends BroadcastReceiver {
         @Override
         public void onReceive(Context context, Intent intent) {
+            if (!Boot.current(context, intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1))) {
+                return;
+            }
             int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
             String message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
             Core.say(context, "java: package installer says " + status + " " + message);
@@ -68,9 +75,10 @@ public final class Updater {
                 if (manager != null) {
                     manager.cancel(NOTE);
                 }
-                if (status != PackageInstaller.STATUS_SUCCESS) {
-                    context.getSharedPreferences(Boot.SHELF, Context.MODE_PRIVATE)
-                            .edit().remove(Boot.RESUME).apply();
+                if (status == PackageInstaller.STATUS_SUCCESS) {
+                    Boot.resume(context, true);
+                } else {
+                    Boot.cancel(context);
                     try {
                         Core.client(context).updateRefused("the package installer did not install the update: " + message);
                     } catch (Exception ignored) {

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { HttpUtil, Msg } from '@/utils';
@@ -7,6 +7,7 @@ import { keys } from '@/api/queryKeys';
 import { useAllSettings } from '@/api/queries/useAllSettings';
 import {
   ClientPageResponseSchema,
+  ClientRecordListSchema,
   EntrypointListSchema,
   OnlinesSchema,
   type ClientDevice,
@@ -36,7 +37,7 @@ const DEFAULT_SUMMARY: ClientsSummary = {
   total: 0, active: 0, online: [], expired: [], expiring: [], disabled: [],
 };
 
-type ClientStatRow = ClientTraffic & { tag?: string; enable?: boolean; expiryAt?: number };
+type ClientStatRow = ClientTraffic & { uid?: string };
 
 async function fetchClientPage(params: ClientQueryParams): Promise<ClientPageResponse> {
   const query = new URLSearchParams();
@@ -57,18 +58,27 @@ export async function fetchEntrypoints(): Promise<Entrypoint[]> {
 }
 
 export function useEntrypoints() {
-  const query = useQuery({ queryKey: keys.entrypoints(), queryFn: fetchEntrypoints, staleTime: Infinity });
-  return query.data ?? [];
+  return useQuery({ queryKey: keys.entrypoints(), queryFn: fetchEntrypoints, staleTime: Infinity });
 }
 
-export function useClients() {
+export function useAllClients(open: boolean) {
+  return useQuery<ClientRecord[]>({
+    queryKey: keys.clients.all(),
+    queryFn: async ({ signal }) => {
+      const msg = await HttpUtil.get('/panel/api/clients/list', undefined, { silent: true, signal });
+      if (!msg?.success || !Array.isArray(msg.obj)) throw new Error(msg?.msg || 'Failed to load clients');
+      return parseMsg(msg, ClientRecordListSchema, 'clients/list').obj ?? [];
+    },
+    enabled: open,
+    staleTime: 0,
+  });
+}
+
+export function useClients(params: ClientQueryParams) {
   const queryClient = useQueryClient();
   const { allSetting } = useAllSettings();
-
-  const [query, setQueryState] = useState<ClientQueryParams>({ page: 1, pageSize: 25 });
-  const setQuery = useCallback((next: ClientQueryParams) => {
-    setQueryState((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
-  }, []);
+  const pageSize = params.pageSize || (Number(allSetting.pageSize) > 0 ? Number(allSetting.pageSize) : 200);
+  const query = { ...params, pageSize };
 
   const listQuery = useQuery({
     queryKey: keys.clients.list(query),
@@ -87,7 +97,6 @@ export function useClients() {
     staleTime: Infinity,
   });
 
-  const onlines = useMemo(() => onlinesQuery.data ?? [], [onlinesQuery.data]);
   const summary = useMemo<ClientsSummary>(() => {
     const served = listQuery.data?.summary ?? DEFAULT_SUMMARY;
     return onlinesQuery.data ? { ...served, online: onlinesQuery.data } : served;
@@ -99,61 +108,64 @@ export function useClients() {
 
   const afterWrite = { onSuccess: (msg: Msg<unknown> | null) => { if (msg?.success) invalidateAll(); } };
 
-  const createMut = useMutation({
+  const { mutateAsync: create } = useMutation({
     mutationFn: (client: Record<string, unknown>) => HttpUtil.post('/panel/api/clients/add', client),
     ...afterWrite,
   });
-  const updateMut = useMutation({
+  const { mutateAsync: save } = useMutation({
     mutationFn: ({ id, client }: { id: number; client: Record<string, unknown> }) =>
       HttpUtil.post(`/panel/api/clients/update/${id}`, client),
     ...afterWrite,
   });
-  const removeMut = useMutation({
-    mutationFn: (id: number) => HttpUtil.post(`/panel/api/clients/del/${id}`),
+  const { mutateAsync: remove } = useMutation({
+    mutationFn: ({ id, uid, editBase }: ClientRecord) => HttpUtil.post(`/panel/api/clients/del/${id}`, { uid, editBase }),
     ...afterWrite,
   });
-  const resetTrafficMut = useMutation({
-    mutationFn: (id: number) => HttpUtil.post(`/panel/api/clients/resetTraffic/${id}`),
+  const { mutateAsync: resetTraffic } = useMutation({
+    mutationFn: ({ id, uid, editBase }: ClientRecord) => HttpUtil.post(`/panel/api/clients/resetTraffic/${id}`, { uid, editBase }),
     ...afterWrite,
   });
 
-  const create = useCallback((client: Record<string, unknown>) => createMut.mutateAsync(client), [createMut]);
   const update = useCallback(
-    (id: number, client: Record<string, unknown>) => updateMut.mutateAsync({ id, client }),
-    [updateMut],
+    (id: number, client: Record<string, unknown>) => save({ id, client }),
+    [save],
   );
-  const remove = useCallback((id: number) => removeMut.mutateAsync(id), [removeMut]);
-  const resetTraffic = useCallback((id: number) => resetTrafficMut.mutateAsync(id), [resetTrafficMut]);
-  const setEnable = useCallback((client: ClientRecord, enable: boolean) => update(client.id, { enable }), [update]);
+  const setEnable = useCallback(({ id, uid, editBase }: ClientRecord, enable: boolean) => update(id, { enable, uid, editBase }), [update]);
 
   const queryRef = useRef(query);
   queryRef.current = query;
 
   const applyTrafficEvent = useCallback((payload: unknown) => {
     const online = (payload as { onlineClients?: string[] } | null)?.onlineClients;
-    if (Array.isArray(online)) queryClient.setQueryData(keys.clients.onlines(), online);
+    if (!Array.isArray(online)) return;
+    const previous = queryClient.getQueryData<string[]>(keys.clients.onlines());
+    const tags = new Set(online);
+    if (previous && previous.length === tags.size && previous.every((tag) => tags.has(tag))) return;
+    queryClient.setQueryData(keys.clients.onlines(), online);
+    void queryClient.invalidateQueries({ queryKey: keys.clients.list({ status: 'online' }) });
   }, [queryClient]);
 
   const applyClientStatsEvent = useCallback((payload: unknown) => {
-    const rows = (payload as { clients?: ClientStatRow[] } | null)?.clients;
-    if (!Array.isArray(rows) || rows.length === 0) return;
-    const byTag = new Map<string, ClientStatRow>();
-    for (const row of rows) if (row?.tag) byTag.set(row.tag, row);
+    const { clients: rows, sessionsKnown } = (payload ?? {}) as { clients?: ClientStatRow[]; sessionsKnown?: boolean };
+    if (!Array.isArray(rows)) return;
+    const byUid = new Map<string, ClientStatRow>();
+    for (const row of rows) if (row?.uid) byUid.set(row.uid, row);
     queryClient.setQueryData<ClientPageResponse>(keys.clients.list(queryRef.current), (prev) => {
       if (!prev) return prev;
-      let touched = false;
+      const summary = prev.summary && typeof sessionsKnown === 'boolean' && prev.summary.sessionsKnown !== sessionsKnown
+        ? { ...prev.summary, sessionsKnown } : prev.summary;
+      let touched = summary !== prev.summary;
       const items = prev.items.map((row) => {
-        const fresh = byTag.get(row.tag);
+        const fresh = row.uid && byUid.get(row.uid);
         if (!fresh) return row;
         touched = true;
         return {
           ...row,
-          enable: fresh.enable ?? row.enable,
-          expiryAt: fresh.expiryAt ?? row.expiryAt,
-          traffic: { up: fresh.up, down: fresh.down, lastOnline: fresh.lastOnline },
+          traffic: fresh.up === undefined && fresh.down === undefined
+            ? null : { up: fresh.up, down: fresh.down, lastOnline: fresh.lastOnline },
         };
       });
-      return touched ? { ...prev, items } : prev;
+      return touched ? { ...prev, summary, items } : prev;
     });
   }, [queryClient]);
 
@@ -163,15 +175,14 @@ export function useClients() {
     filtered: listQuery.data?.filtered ?? 0,
     summary,
     allGroups: listQuery.data?.groups ?? [],
-    query,
-    setQuery,
-    onlines,
-    loading: listQuery.isPending,
+    editBase: listQuery.data?.editBase,
+    onlines: summary.online,
+    loading: listQuery.isPending || listQuery.isPlaceholderData,
     refreshing: listQuery.isFetching,
     fetched: listQuery.data !== undefined || listQuery.isError,
     fetchError: listQuery.error ? (listQuery.error as Error).message : '',
-    expireDiff: (Number(allSetting.expireDiff) || 0) * 86400000,
-    pageSize: Number(allSetting.pageSize) || 0,
+    expireDiff: (Number(allSetting.expireDiff) > 0 ? Number(allSetting.expireDiff) : 3) * 86400000,
+    pageSize,
     refresh: invalidateAll,
     create,
     update,

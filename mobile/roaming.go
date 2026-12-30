@@ -2,81 +2,95 @@ package qdmobile
 
 import (
 	"context"
-	"sync/atomic"
 	"time"
 
 	"github.com/jaywehosl/qd/internal/clientrun"
-	"github.com/jaywehosl/qd/internal/pace"
+	"github.com/jaywehosl/qd/internal/qcli"
 )
 
-var moving atomic.Bool
+type pathCheck struct {
+	live       *qcli.Tunnel
+	tag, under string
+	ctx        context.Context
+	cancel     context.CancelFunc
+}
 
-func (c *Client) watch(ctx context.Context, stop <-chan struct{}) {
-	c.mu.Lock()
-	live := c.live
-	c.mu.Unlock()
-	if live == nil {
-		return
+func (c *Client) nextCheckLocked() *pathCheck {
+	if c.pathCheck != nil {
+		c.pathCheck.cancel()
+		c.pathCheck = nil
 	}
+	if c.running && c.live != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		c.pathCheck = &pathCheck{live: c.live, tag: c.netTag, under: c.pathTag, ctx: ctx, cancel: cancel}
+	}
+	return c.pathCheck
+}
 
+func (p *pathCheck) wait(delay time.Duration) bool {
+	select {
+	case <-p.ctx.Done():
+		return false
+	case <-time.After(delay):
+		return p.ctx.Err() == nil
+	}
+}
+
+func (c *Client) watch(ctx context.Context, stop <-chan struct{}, live *qcli.Tunnel) {
 	clientrun.Watch{
-		Live:    live,
-		Migrate: c.move,
+		Live: live,
+		Migrate: func(ctx context.Context) bool {
+			c.mu.Lock()
+			check := c.pathCheck
+			c.mu.Unlock()
+			if check != nil && check.live == live && ctx.Err() == nil {
+				c.move(check)
+			}
+			return true
+		},
 		Lost: func(why error) {
 			say("roam: %v, coming back", why)
-			go c.lost()
+			go c.lost(live, nil)
 		},
 		Say: say,
 	}.Run(ctx, stop)
 }
 
-func (c *Client) pathAnswers(ctx context.Context) bool { return c.pathAnswersIn(ctx, pace.AskWait) }
-
-func (c *Client) pathAnswersIn(ctx context.Context, wait time.Duration) bool {
+func (c *Client) move(check *pathCheck) {
+	c.migrateMu.Lock()
+	defer c.migrateMu.Unlock()
 	c.mu.Lock()
-	live := c.live
+	if c.pathCheck != check || check.ctx.Err() != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.pathTag = ""
 	c.mu.Unlock()
-	if live == nil {
-		return false
-	}
-	return clientrun.PathAnswers(ctx, live, wait, say)
-}
 
-func (c *Client) migrate(ctx context.Context) {
-	if !c.move(ctx) && ctx.Err() == nil {
-		go c.lost()
-	}
-}
-
-func (c *Client) move(ctx context.Context) bool {
-	if !moving.CompareAndSwap(false, true) {
-		return true
-	}
-	defer moving.Store(false)
-
-	c.mu.Lock()
-	live := c.live
-	c.mu.Unlock()
-	if live == nil {
-		return true
-	}
-	if !clientrun.Move(ctx, live, say) {
-		return false
-	}
-
-	c.mu.Lock()
-	c.pathTag = c.netTag
-	c.mu.Unlock()
-	c.wire().Reset()
-	go func() {
-		held := func() bool {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			return c.running && c.live == live
+	live := check.live
+	if !clientrun.Move(check.ctx, live, say) {
+		if check.ctx.Err() == nil {
+			go c.lost(live, check)
 		}
+		return
+	}
+
+	c.mu.Lock()
+	if c.pathCheck != check {
+		c.mu.Unlock()
+		return
+	}
+	c.pathTag = check.tag
+	proof := c.nextCheckLocked()
+	talk := c.talk
+	c.mu.Unlock()
+	if talk != nil {
+		talk.Reset()
+	}
+	go func() {
+		held := func() bool { return proof.ctx.Err() == nil }
 		if !clientrun.Prove(live, held, say) && held() {
-			go c.lost()
+			c.lost(live, proof)
 		}
 	}()
-	return true
 }

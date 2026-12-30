@@ -23,7 +23,7 @@ export class WebSocketClient {
   private shouldReconnect: boolean;
   private reconnectTimer: ReturnType<typeof setTimeout> | null;
   private listeners: Map<string, Set<WebSocketListener>>;
-  private throttledEmits: Map<string, { timer: any; lastArgs: any[] }>;
+  private throttledEmits: Map<string, { timer: ReturnType<typeof setTimeout>; lastArgs?: unknown[] }>;
 
   constructor(basePath = '') {
     this.basePath = basePath;
@@ -56,9 +56,12 @@ export class WebSocketClient {
       this.ws = null;
     }
     this.isConnected = false;
+    this.#clearPending();
+  }
 
+  #clearPending(): void {
     for (const state of this.throttledEmits.values()) {
-      if (state.timer) clearTimeout(state.timer);
+      clearTimeout(state.timer);
     }
     this.throttledEmits.clear();
   }
@@ -116,11 +119,13 @@ export class WebSocketClient {
       this.#emit('error', event);
     });
 
-    socket.addEventListener('close', () => {
+    socket.addEventListener('close', (event) => {
       if (this.ws !== socket) return;
       this.isConnected = false;
       this.ws = null;
-      this.#emit('disconnected');
+      this.#clearPending();
+      if (event.code === 1008) this.shouldReconnect = false;
+      this.#emit('disconnected', event.code);
       if (this.shouldReconnect) this.#scheduleReconnect();
     });
   }
@@ -164,22 +169,18 @@ export class WebSocketClient {
   #emit(event: string, ...args: unknown[]): void {
     const throttledEvents = ['client_stats', 'nodes', 'traffic'];
     if (throttledEvents.includes(event)) {
-      let state = this.throttledEmits.get(event);
-      if (!state) {
-        state = { timer: null, lastArgs: [] };
-        this.throttledEmits.set(event, state);
+      const state = this.throttledEmits.get(event);
+      if (state) {
+        state.lastArgs = args;
+        return;
       }
-      state.lastArgs = args;
-      if (!state.timer) {
-        this.#dispatch(event, ...args);
-        state.timer = setTimeout(() => {
-          if (state && state.lastArgs.length > 0) {
-            this.#dispatch(event, ...state.lastArgs);
-            state.lastArgs = [];
-          }
-          if (state) state.timer = null;
-        }, 100);
-      }
+      const timer = setTimeout(() => {
+        const latest = this.throttledEmits.get(event)?.lastArgs;
+        this.throttledEmits.delete(event);
+        if (latest) this.#dispatch(event, ...latest);
+      }, 100);
+      this.throttledEmits.set(event, { timer });
+      this.#dispatch(event, ...args);
       return;
     }
     this.#dispatch(event, ...args);

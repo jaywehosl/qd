@@ -7,6 +7,9 @@ interface MetricsPanelValue {
   notifyOpen: boolean;
   setNotifyOpen: (v: boolean) => void;
   toggleNotify: () => void;
+  backupOpen: boolean;
+  operationRef?: string;
+  setBackupOpen: (v: boolean, ref?: string) => void;
 }
 
 const MetricsPanelContext = createContext<MetricsPanelValue | null>(null);
@@ -14,6 +17,8 @@ const MetricsPanelContext = createContext<MetricsPanelValue | null>(null);
 export function MetricsPanelProvider({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const [notifyOpen, setNotifyOpen] = useState(false);
+  const [backupOpen, setBackup] = useState(false);
+  const [operationRef, setOperationRef] = useState<string>();
   const value = useMemo<MetricsPanelValue>(
     () => ({
       open,
@@ -24,12 +29,18 @@ export function MetricsPanelProvider({ children }: { children: ReactNode }) {
       },
       notifyOpen,
       setNotifyOpen,
+      backupOpen,
+      operationRef,
+      setBackupOpen: (v: boolean, ref?: string) => {
+        setOperationRef(ref);
+        setBackup(v);
+      },
       toggleNotify: () => {
         setNotifyOpen(!notifyOpen);
         if (!notifyOpen) setOpen(false);
       },
     }),
-    [open, notifyOpen],
+    [open, notifyOpen, backupOpen, operationRef],
   );
   return <MetricsPanelContext.Provider value={value}>{children}</MetricsPanelContext.Provider>;
 }

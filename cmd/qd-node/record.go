@@ -19,6 +19,8 @@ func (state *controlState) recordTelemetry() {
 }
 
 func (state *controlState) flush() {
+	state.admin.RLock()
+	defer state.admin.RUnlock()
 	stats := state.sessionStats()
 	clients, err := state.data().Clients()
 	if err != nil {

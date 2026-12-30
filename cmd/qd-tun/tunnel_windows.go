@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jaywehosl/qd/internal/clientstate"
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/ippkt"
 	"github.com/jaywehosl/qd/internal/qcli"
 	"github.com/jaywehosl/qd/internal/qcli/guard"
@@ -27,6 +28,12 @@ import (
 var keepSocket func(fd uintptr)
 
 var lateAside atomic.Pointer[[]netip.Prefix]
+
+var capture atomic.Pointer[windivert.Monitor]
+
+func (p hostPlatform) InterfaceReport() (any, error) {
+	return capture.Load().Report()
+}
 
 func keepAsideReset() { lateAside.Store(nil) }
 
@@ -90,19 +97,20 @@ func (t *tunnel) opener() (sourceOpener, error) {
 	icmpOnce.Do(holdICMPRule)
 	dll, err := unpackDriver()
 	if err != nil {
-		return nil, err
+		return nil, fault.Wrap(fault.Driver, err)
 	}
 	return func(ctx context.Context, live *qcli.Tunnel, keepOut []netip.Prefix) (packet.Source, error) {
 		held := t.bypass(live, keepOut)
 		keptOut.Store(&held)
 		filter := windivert.BuildFilter(windivert.CaptureConfig{
 			TCP: true, UDP: true, DNS: t.servesDNS(),
-			Bypass: t.bypass(live, keepOut),
+			Bypass: held,
 		})
 		src, err := openDriver(dll, filter)
 		if err != nil {
-			return nil, err
+			return nil, fault.Wrap(fault.Driver, err)
 		}
+		capture.Store(src.Monitor())
 		if r := routeByProcess.Load(); r != nil {
 			go r.watchSockets(ctx, dll)
 		}

@@ -194,6 +194,7 @@ func (s *shell) carry(url string) {
 	fit(handle, 1280, 860)
 	dress(handle, false)
 	chrome.take(handle)
+	view.Init("window.qdNativeFiles = true")
 
 	view.Bind("qdWindowTheme", func(dark bool) {
 		view.Dispatch(func() { dress(handle, dark) })

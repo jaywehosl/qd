@@ -17,6 +17,8 @@ import (
 	"github.com/jaywehosl/qd/internal/clientapi"
 	"github.com/jaywehosl/qd/internal/clientdns"
 	"github.com/jaywehosl/qd/internal/clientrun"
+	"github.com/jaywehosl/qd/internal/clientstate"
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/peers"
 	"github.com/jaywehosl/qd/internal/qcli"
 	"github.com/jaywehosl/qd/internal/qcli/packet"
@@ -41,6 +43,7 @@ type tunnelConfig struct {
 	Key *qdcrypt.Key
 
 	Tickets tls.ClientSessionCache
+	History *clientstate.DB
 }
 
 type tunnel struct {
@@ -126,7 +129,7 @@ func (t *tunnel) Start(servers []string, sessionID uint32) error {
 		return errAlreadyUp
 	case t.cfg.Key == nil:
 		t.mu.Unlock()
-		return fmt.Errorf("no network key yet")
+		return fault.New(fault.Subscription, "no network key yet")
 	}
 	ctx, abort := context.WithCancel(context.Background())
 	t.starting, t.abort = true, abort
@@ -202,7 +205,7 @@ func (t *tunnel) bring(ctx context.Context, servers []string) (*clientrun.Carrie
 	sharp := sharpTimers()
 	keepOut := t.peerAddresses()
 
-	var plan clientrun.Plan
+	plan := clientrun.Plan{Record: t.cfg.History.Recorder(), Speed: reportSpeed}
 	if t.servesDNS() {
 		plan.DNS = &clientdns.Config{
 			Node: servers[0], Token: t.token(), Ask: nodeTalk.Ask,

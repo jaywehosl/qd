@@ -5,6 +5,9 @@ import { DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined } from '@ant
 
 import { Button, Card, DataTable, Dialog, Field, Input, Switch, Tag, toast, type ColumnDef } from '@/components/ds';
 import { SettingListItem } from '@/components/ui';
+import { AdminSearch } from '@/components/ui/AdminSearch';
+import { useCompactAdmin } from '@/hooks/useMediaQuery';
+import { useEditBase } from '@/hooks/useEditBase';
 import { HttpUtil } from '@/utils';
 import type { AllSetting } from '@/models/setting';
 
@@ -14,6 +17,8 @@ interface DnsTabProps {
 }
 
 interface DnsRecord {
+  uid?: string;
+  editBase?: string;
   id: number;
   suffix: string;
   v4: string;
@@ -57,7 +62,7 @@ interface HeldRow extends HeldList {
 interface NodeLists {
   nodeId: number;
   tag: string;
-  lists: HeldList[];
+  lists: HeldList[] | null;
 }
 
 const THREATS = 'tif';
@@ -82,34 +87,96 @@ const COVERAGE = [
 
 const blank: DnsRecord = { id: 0, suffix: '', v4: '', v6: '', comment: '', enable: true, allow: false };
 
+interface DnsRowsProps {
+  records: DnsRecord[];
+  columns: ColumnDef<DnsRecord, unknown>[];
+  allow: boolean;
+  loading: boolean;
+  failure?: string;
+  retry: () => void;
+  edit: (r: DnsRecord) => void;
+  remove: (r: DnsRecord) => void;
+}
+
+function DnsRows({ records, columns, allow, loading, failure, retry, edit, remove }: DnsRowsProps) {
+  const { t } = useTranslation();
+  const compact = useCompactAdmin();
+  const [search, setSearch] = useState('');
+  const needle = search.trim().toLowerCase();
+  const visible = records.filter((r) => !needle ||
+    [r.suffix, r.v4, r.v6, r.comment].some((value) => value?.toLowerCase().includes(needle)));
+  const empty = loading ? t('loading') : needle ? t('noData')
+    : t(allow ? 'pages.settings.blockAllowNone' : 'pages.settings.dnsNoRecords');
+  if (failure) return (
+    <div role="alert" className="ms-error">
+      <span>{failure}</span>
+      <Button loading={loading} onClick={retry}>{t('refresh')}</Button>
+    </div>
+  );
+  return (
+    <div className="dns-table dns-rules">
+      {(records.length > 4 || search) && (
+        <AdminSearch label={t(allow ? 'pages.settings.dnsAllowSearch' : 'pages.settings.dnsSearch')}
+          value={search} onChange={setSearch} />
+      )}
+      {!compact ? (
+        <DataTable data={visible} columns={columns} getRowId={(row) => row.uid || String(row.id)} empty={empty} />
+      ) : visible.length === 0 ? (
+        <div className="ge-empty">{empty}</div>
+      ) : visible.map((r) => (
+        <div className="mc" key={r.uid || r.id}>
+          <button type="button" className="mc__open" onClick={() => edit(r)}>
+            <span className={r.enable ? 'mc__dot is-online' : 'mc__dot is-disabled'} />
+            <span className="mc__body">
+              <span className="mc__name">{r.suffix}</span>
+              {!r.enable && <span>{t('disabled')}</span>}
+              {!allow && [r.v4, r.v6].filter(Boolean).map((ip) => <span key={ip} dir="ltr">{ip}</span>)}
+              {r.comment && <span className="dns-comment">{r.comment}</span>}
+            </span>
+          </button>
+          <Button variant="text" danger icon={<DeleteOutlined />} aria-label={t('delete') + ' · ' + r.suffix}
+            onClick={() => remove(r)} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export default function DnsTab({ allSetting, updateSetting }: DnsTabProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
 
   const [editing, setEditing] = useState<DnsRecord | null>(null);
-  const { data: held = [] } = useQuery<NodeLists[]>({
+  const [deleting, setDeleting] = useState<DnsRecord | null>(null);
+  const [compare, setCompare] = useState(false);
+  const compact = useCompactAdmin();
+  const createBase = useEditBase(!!editing && !editing.id);
+  const { data: held = [], error: listError } = useQuery<NodeLists[]>({
     queryKey: ['dns', 'lists'],
     queryFn: async () => {
       const msg = await HttpUtil.get<NodeLists[]>('/panel/api/dns/lists', undefined, { silent: true });
-      return msg?.success ? (msg.obj ?? []).sort((a, b) => a.nodeId - b.nodeId) : [];
+      if (!msg?.success) throw new Error(msg?.msg || t('somethingWentWrong'));
+      return (msg.obj ?? []).sort((a, b) => a.nodeId - b.nodeId);
     },
     refetchInterval: 10000,
   });
   const on = (id: string) => (id === THREATS ? !!allSetting.blockTif : allSetting.blockTier === id);
 
-  const { data: records = [], isFetching } = useQuery<DnsRecord[]>({
+  const { data: records = [], isFetching, error, refetch } = useQuery<DnsRecord[]>({
     queryKey: ['dns', 'records'],
     queryFn: async () => {
       const msg = await HttpUtil.get<DnsRecord[]>('/panel/api/dns/records', undefined, { silent: true });
-      return msg?.success ? (msg.obj ?? []) : [];
+      if (!msg?.success || !Array.isArray(msg.obj)) throw new Error(msg?.msg || t('somethingWentWrong'));
+      return msg.obj;
     },
   });
 
-  const { data: stats = [] } = useQuery<DnsNodeStats[]>({
+  const { data: stats = [], error: statsError } = useQuery<DnsNodeStats[]>({
     queryKey: ['dns', 'stats'],
     queryFn: async () => {
       const msg = await HttpUtil.get<DnsNodeStats[]>('/panel/api/dns/stats', undefined, { silent: true });
-      return msg?.success ? (msg.obj ?? []).sort((a, b) => a.nodeId - b.nodeId) : [];
+      if (!msg?.success) throw new Error(msg?.msg || t('somethingWentWrong'));
+      return (msg.obj ?? []).sort((a, b) => a.nodeId - b.nodeId);
     },
     refetchInterval: 10000,
   });
@@ -128,8 +195,11 @@ export default function DnsTab({ allSetting, updateSetting }: DnsTabProps) {
   });
 
   const remove = useMutation({
-    mutationFn: async (id: number) => HttpUtil.post('/panel/api/dns/records/del', { id }),
-    onSuccess: () => refresh(),
+    mutationFn: async ({ id, uid, editBase }: DnsRecord) => HttpUtil.post('/panel/api/dns/records/del', { id, uid, editBase }),
+    onSuccess: (msg) => {
+      if (msg?.success) setDeleting(null);
+      refresh();
+    },
   });
 
   const flush = useMutation({
@@ -145,7 +215,7 @@ export default function DnsTab({ allSetting, updateSetting }: DnsTabProps) {
     onSuccess: () => refresh(),
   });
 
-  const heldRows = useMemo<HeldRow[]>(() => held.flatMap((node): HeldRow[] => (node.lists.length > 0
+  const heldRows = useMemo<HeldRow[]>(() => held.flatMap((node): HeldRow[] => (node.lists?.length
     ? node.lists.map((l, i) => ({ ...l, key: `${node.nodeId}:${l.id}`, tag: node.tag, first: i === 0, idle: false }))
     : [{
       key: String(node.nodeId), tag: node.tag, first: true, idle: true,
@@ -199,7 +269,7 @@ export default function DnsTab({ allSetting, updateSetting }: DnsTabProps) {
       cell: ({ row }) => (
         <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span>{row.original.suffix}</span>
-          {!row.original.enable && <Tag tone="warning">off</Tag>}
+          {!row.original.enable && <Tag tone="warning">{t('disabled')}</Tag>}
         </span>
       ),
     },
@@ -211,21 +281,22 @@ export default function DnsTab({ allSetting, updateSetting }: DnsTabProps) {
       header: '',
       cell: ({ row }) => (
         <span style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
-          <Button size="sm" variant="text" onClick={() => setEditing({ ...row.original })}>
+          <Button size="sm" variant="text" aria-label={t('edit') + ' · ' + row.original.suffix} onClick={() => setEditing({ ...row.original })}>
             <EditOutlined />
           </Button>
           <Button
             size="sm"
             variant="text"
             danger
-            onClick={() => remove.mutate(row.original.id)}
+            aria-label={t('delete') + ' · ' + row.original.suffix}
+            onClick={() => setDeleting(row.original)}
           >
             <DeleteOutlined />
           </Button>
         </span>
       ),
     },
-  ], [t, remove]);
+  ], [t]);
 
   const allowColumns = useMemo(
     () => columns.filter((c) => !('accessorKey' in c) || (c.accessorKey !== 'v4' && c.accessorKey !== 'v6')),
@@ -233,6 +304,14 @@ export default function DnsTab({ allSetting, updateSetting }: DnsTabProps) {
   );
   const own = useMemo(() => records.filter((r) => !r.allow), [records]);
   const spared = useMemo(() => records.filter((r) => r.allow), [records]);
+  const rowsProps = {
+    loading: isFetching, failure: error?.message, retry: () => void refetch(),
+    edit: setEditing, remove: setDeleting,
+  };
+  const changeList = (id: string) => updateSetting(id === THREATS
+    ? { blockTif: !allSetting.blockTif }
+    : { blockTier: allSetting.blockTier === id ? '' : id });
+  const compareLists = !compact || compare;
 
   return (
     <div className="dns-tab">
@@ -314,23 +393,33 @@ export default function DnsTab({ allSetting, updateSetting }: DnsTabProps) {
         title={t('pages.settings.blockTitle')}
         extra={(
           <Button size="sm" variant="text" onClick={() => pull.mutate()} disabled={pull.isPending}>
-            <ReloadOutlined /> {t('pages.settings.blockRefresh')}
+            <ReloadOutlined aria-hidden /> {t('pages.settings.blockRefresh')}
           </Button>
         )}
       >
         <p className="dns-route__note">{t('pages.settings.blockDesc')}</p>
-        <div className="bl-scroll">
-          <div className="bl-matrix">
+        {compact && (
+          <div className="dns-tiers">
+            {COLUMNS.map(({ id, title }) => (
+              <button key={id} type="button" className="ge-pick" aria-pressed={on(id)}
+                onClick={() => changeList(id)}>{title}</button>
+            ))}
+            <Button variant="text" aria-expanded={compare} aria-controls="dns-coverage"
+              onClick={() => setCompare(!compare)}>{t(compare ? 'adminSearch.less' : 'pages.settings.dnsCompare')}</Button>
+          </div>
+        )}
+        <div className="bl-scroll" id="dns-coverage">
+          <div className={compareLists ? 'bl-matrix' : 'bl-matrix dns-current'}>
             <span />
-            {COLUMNS.map((c) => (
+            {compareLists && COLUMNS.map((c) => compact ? (
+              <span key={c.id} className={on(c.id) ? 'bl-col is-on' : 'bl-col'}>{c.title}</span>
+            ) : (
               <button
                 key={c.id}
                 type="button"
                 className={`bl-col${on(c.id) ? ' is-on' : ''}`}
                 aria-pressed={on(c.id)}
-                onClick={() => updateSetting(c.id === THREATS
-                  ? { blockTif: !allSetting.blockTif }
-                  : { blockTier: allSetting.blockTier === c.id ? '' : c.id })}
+                onClick={() => changeList(c.id)}
               >
                 {c.title}
               </button>
@@ -339,7 +428,7 @@ export default function DnsTab({ allSetting, updateSetting }: DnsTabProps) {
             {COVERAGE.map((row) => (
               <Fragment key={row.key}>
                 <span className="bl-row">{t(`pages.settings.blockCovers.${row.key}`)}</span>
-                {COLUMNS.map((c, i) => (
+                {compareLists && COLUMNS.map((c, i) => (
                   <span key={c.id} className={`bl-cell${on(c.id) ? ' is-on' : ''}`}>
                     <i className="bl-dot" data-level={row.levels[i]} />
                   </span>
@@ -360,6 +449,27 @@ export default function DnsTab({ allSetting, updateSetting }: DnsTabProps) {
           <span><i className="bl-dot" data-level={0} /> {t('pages.settings.blockNone')}</span>
         </div>
 
+        {listError ? <p className="ms-error" role="alert">{listError.message}</p> : compact ? (
+          <div className="dns-held">
+            {held.length === 0 && <p>{t('pages.settings.blockWaiting')}</p>}
+            {held.map((node) => (
+              <section key={node.nodeId}>
+                <b>{node.tag}</b>
+                {!node.lists?.length ? <span>{t('pages.settings.blockIdle')}</span> : node.lists.map((list) => (
+                  <div key={list.id}>
+                    <span>{list.title}</span>
+                    <span>{list.entries.toLocaleString()} · {t(list.error
+                      ? list.entries ? 'pages.settings.blockStale' : 'pages.settings.blockFailed'
+                      : list.entries ? 'pages.settings.blockInForce' : 'pages.settings.blockLoading')}</span>
+                    {list.version && <span>{t('pages.settings.blockVersion')} · {list.version}</span>}
+                    {list.fetched > 0 && <span>{t('pages.settings.blockChecked')} · {new Date(list.fetched * 1000).toLocaleString()}</span>}
+                    {list.error && <span className="ms-error">{list.error}</span>}
+                  </div>
+                ))}
+              </section>
+            ))}
+          </div>
+        ) : (
         <div className="dns-table bl-table">
           <DataTable
             data={heldRows}
@@ -369,46 +479,33 @@ export default function DnsTab({ allSetting, updateSetting }: DnsTabProps) {
             empty={t('pages.settings.blockWaiting')}
           />
         </div>
+        )}
 
         <div className="bl-allow">
           <span className="dns-route__note">{t('pages.settings.blockAllow')}</span>
-          <Button size="sm" onClick={() => setEditing({ ...blank, allow: true })}>
-            <PlusOutlined /> {t('pages.settings.blockAllowAdd')}
+          <Button size="sm" disabled={!!error} onClick={() => setEditing({ ...blank, allow: true })}>
+            <PlusOutlined aria-hidden /> {t('pages.settings.blockAllowAdd')}
           </Button>
         </div>
-        <div className="dns-table">
-          <DataTable
-            data={spared}
-            columns={allowColumns}
-            getRowId={(row) => String(row.id)}
-            empty={isFetching ? '…' : t('pages.settings.blockAllowNone')}
-          />
-        </div>
+        <DnsRows {...rowsProps} records={spared} columns={allowColumns} allow />
       </Card>
 
       <Card
         title={t('pages.settings.dnsRecords')}
         extra={(
           <span className="dns-head__actions">
-          <Button size="sm" onClick={() => setEditing({ ...blank })}>
-            <PlusOutlined /> {t('pages.settings.dnsRecordAdd')}
+          <Button size="sm" disabled={!!error} onClick={() => setEditing({ ...blank })}>
+            <PlusOutlined aria-hidden /> {t('pages.settings.dnsRecordAdd')}
           </Button>
           <Button size="sm" variant="text" onClick={() => flush.mutate()} disabled={flush.isPending}>
-            <ReloadOutlined /> {t('pages.settings.dnsFlush')}
+            <ReloadOutlined aria-hidden /> {t('pages.settings.dnsFlush')}
           </Button>
           </span>
         )}
       >
-      <div className="dns-table">
-        <DataTable
-          data={own}
-          columns={columns}
-          getRowId={(row) => String(row.id)}
-          empty={isFetching ? '…' : t('pages.settings.dnsNoRecords')}
-        />
-      </div>
+      <DnsRows {...rowsProps} records={own} columns={columns} allow={false} />
 
-      {stats.length > 0 && (
+      {statsError ? <p role="alert" className="ms-error">{statsError.message}</p> : stats.length > 0 && (
         <div className="dns-stats">
           {stats.map((s) => (
             <div key={s.nodeId} className="dns-stats__row">
@@ -441,6 +538,17 @@ export default function DnsTab({ allSetting, updateSetting }: DnsTabProps) {
       </Card>
 
       <Dialog
+        open={!!deleting}
+        onOpenChange={(open) => { if (!open) setDeleting(null); }}
+        title={t(deleting?.allow ? 'pages.settings.dnsAllowDelete' : 'pages.settings.dnsDelete', { name: deleting?.suffix })}
+        okText={t('delete')}
+        okDanger
+        confirmLoading={remove.isPending}
+        onOk={() => { if (deleting) remove.mutate(deleting); }}
+      >
+        {deleting && <div className="backup-detail">{[deleting.v4, deleting.v6, deleting.comment].filter(Boolean).join('\n')}</div>}
+      </Dialog>
+      <Dialog
         open={editing !== null}
         onOpenChange={(o) => { if (!o) setEditing(null); }}
         title={editing?.allow
@@ -448,17 +556,20 @@ export default function DnsTab({ allSetting, updateSetting }: DnsTabProps) {
           : editing?.id ? t('pages.settings.dnsRecordEdit') : t('pages.settings.dnsRecordAdd')}
         okText={t('save')}
         cancelText={t('cancel')}
-        okDisabled={!editing?.suffix || (!editing?.allow && !editing?.v4 && !editing?.v6)}
+        okDisabled={!editing?.suffix.trim() || (!editing?.allow && !editing?.v4.trim() && !editing?.v6.trim())}
         confirmLoading={save.isPending}
-        onOk={() => { if (editing) save.mutate(editing); }}
+        onOk={() => { if (editing) save.mutate({ ...editing, editBase: editing.editBase ?? createBase() }); }}
         autoHeight
         width={480}
       >
         {editing && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <fieldset className="dns-edit" disabled={save.isPending}>
             <Field label={t('pages.settings.dnsRecordName')}>
               <Input
                 value={editing.suffix}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 placeholder={editing.allow ? 'ads.example.com' : 'internal.example.com'}
                 onChange={(e) => setEditing({ ...editing, suffix: e.target.value })}
               />
@@ -492,9 +603,9 @@ export default function DnsTab({ allSetting, updateSetting }: DnsTabProps) {
                 checked={editing.enable}
                 onChange={(v) => setEditing({ ...editing, enable: v })}
               />
-              {t('pages.settings.dnsRecordEnable')}
+              {t(editing.allow ? 'pages.settings.dnsAllowEnable' : 'pages.settings.dnsRecordEnable')}
             </label>
-          </div>
+          </fieldset>
         )}
       </Dialog>
     </div>

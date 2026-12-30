@@ -38,7 +38,7 @@ export function hostChecks(): HostCheck[] {
   }
 }
 
-export function saveOnPhone(name: string, blob: Blob): boolean {
+export function saveOnPhone(name: string, blob: Blob, saved?: () => void): boolean {
   const host = phone();
   if (!host?.saveData) return false;
   void blob.arrayBuffer().then((raw) => {
@@ -46,9 +46,12 @@ export function saveOnPhone(name: string, blob: Blob): boolean {
     let text = '';
     for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     const said = host.saveData?.(name, btoa(text)) ?? '';
-    if (said.startsWith('Downloads/')) toast.success(said);
+    if (said.startsWith('Downloads/')) {
+      saved?.();
+      toast.success(said);
+    }
     else toast.error(said);
-  });
+  }).catch((error) => toast.error(String(error)));
   return true;
 }
 

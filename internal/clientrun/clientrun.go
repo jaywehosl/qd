@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jaywehosl/qd/internal/clientdns"
+	"github.com/jaywehosl/qd/internal/clientstate"
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/qcli"
 	"github.com/jaywehosl/qd/internal/qcli/packet"
 )
@@ -20,6 +22,8 @@ type Plan struct {
 	Source func(context.Context, *qcli.Tunnel) (packet.Source, error)
 	Lost   func(error)
 	Ride   func(live *qcli.Tunnel) (release func())
+	Record clientstate.RecordUsage
+	Speed  func(up, down uint64, span time.Duration)
 	Say    func(format string, args ...any)
 }
 
@@ -42,7 +46,7 @@ const shutGrace = time.Second
 
 func Carry(ctx context.Context, p Plan) (*Carried, error) {
 	if len(p.Dial.Endpoints) == 0 {
-		return nil, errors.New("no entrypoint to dial")
+		return nil, fault.New(fault.NoEntry, "no entrypoint to dial")
 	}
 	if p.Source == nil {
 		return nil, errors.New("no source of packets")
@@ -67,7 +71,7 @@ func Carry(ctx context.Context, p Plan) (*Carried, error) {
 	if p.DNS != nil {
 		made, err := clientdns.New(*p.DNS)
 		if err != nil {
-			return give(fmt.Errorf("dns: %w", err))
+			return give(fmt.Errorf("dns: %w", fault.DNS(err)))
 		}
 		dns = made
 		undo = append(undo, func() { dns.Close() })
@@ -102,7 +106,7 @@ func Carry(ctx context.Context, p Plan) (*Carried, error) {
 
 	src, err := p.Source(round, live)
 	if err != nil {
-		return give(err)
+		return give(fault.Fallback(err, fault.Tunnel))
 	}
 
 	out := &Carried{
@@ -120,6 +124,18 @@ func Carry(ctx context.Context, p Plan) (*Carried, error) {
 		})
 	}
 	context.AfterFunc(round, func() { time.AfterFunc(shutGrace, shut) })
+
+	if p.Record != nil {
+		done := make(chan struct{})
+		out.Quit = func() {
+			quit()
+			<-done
+		}
+		go func() {
+			defer close(done)
+			out.meter(p.Record, p.Speed, p.Say)
+		}()
+	}
 
 	go func() {
 		defer close(out.Gone)

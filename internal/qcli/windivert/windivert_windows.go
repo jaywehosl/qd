@@ -72,6 +72,10 @@ func (a *Address) IfIdx() uint32 { return binary.LittleEndian.Uint32(a.data[0:4]
 
 func (a *Address) SetIfIdx(idx uint32) { binary.LittleEndian.PutUint32(a.data[0:4], idx) }
 
+func (a *Address) SubIfIdx() uint32 { return binary.LittleEndian.Uint32(a.data[4:8]) }
+
+func (a *Address) SetSubIfIdx(idx uint32) { binary.LittleEndian.PutUint32(a.data[4:8], idx) }
+
 type SocketData struct {
 	ProcessID  uint32
 	LocalAddr  netip.Addr

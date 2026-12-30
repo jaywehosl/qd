@@ -8,7 +8,7 @@ import {
   ThunderboltOutlined,
 } from '@ant-design/icons';
 
-import { Card } from '@/components/ds';
+import { Alert, Button, Card } from '@/components/ds';
 import { Spin, VerticalTabs } from '@/components/ui';
 import BackToTop from '@/components/ui/BackToTop';
 import { useTheme } from '@/hooks/useTheme';
@@ -32,7 +32,12 @@ export default function SettingsPage() {
     allSetting,
     updateSetting,
     fetched,
+    available, paused, dirty, spinning, conflicts, unconfirmed, invalid,
+    requestSave, resolveConflict, discard, refreshSettings, dismissWarning,
   } = useSettingsController();
+
+  const display = (value: string | number | boolean) =>
+    typeof value === 'boolean' ? t('pages.index.changes.' + value) : String(value) || '—';
 
   const tabItems = useMemo(() => [
     { key: 'preferences', label: t('pages.settings.preferences'), icon: <SettingOutlined /> },
@@ -75,6 +80,48 @@ export default function SettingsPage() {
                 </div>
 
                 <div className="page-stack">
+                  {!available && (
+                    <Alert tone="warning" title={t('pages.settings.unavailable')} description={(
+                      <div className="settings-change-actions">
+                        <Button size="sm" onClick={() => void refreshSettings()}>{t('refresh')}</Button>
+                      </div>
+                    )} />
+                  )}
+                  {unconfirmed && (
+                    <Alert tone="warning" title={t('pages.settings.restartUnverified')} description={(
+                      <div className="settings-change-actions">
+                        <span>{unconfirmed}</span>
+                        <Button size="sm" onClick={dismissWarning}>{t('close')}</Button>
+                      </div>
+                    )} />
+                  )}
+                  {conflicts.length > 0 && (
+                    <Alert tone="warning" title={t('pages.settings.changedElsewhere')} description={(
+                      <div className="settings-change-list">
+                        {conflicts.map((item) => (
+                          <div key={item.field}>
+                            <strong>{t('pages.index.fields.' + item.field, { defaultValue: item.field })}</strong>
+                            <div>{t('pages.settings.oldValue', { value: display(item.before) })}</div>
+                            <div>{t('pages.settings.networkValue', { value: display(item.current) })}</div>
+                            <div>{t('pages.settings.localValue', { value: display(item.next) })}</div>
+                          </div>
+                        ))}
+                        <div className="settings-change-actions">
+                          <Button size="sm" onClick={() => resolveConflict(false)}>{t('pages.settings.useNetwork')}</Button>
+                          <Button size="sm" variant="primary" onClick={() => resolveConflict(true)}>{t('pages.settings.useMine')}</Button>
+                        </div>
+                      </div>
+                    )} />
+                  )}
+                  {dirty && (paused || invalid) && !spinning && conflicts.length === 0 && (
+                    <Alert tone="warning" title={t('pages.settings.notSaved')} description={(
+                      <div className="settings-change-actions">
+                        {invalid && <span>{invalid}</span>}
+                        <Button size="sm" onClick={discard}>{t('pages.settings.discard')}</Button>
+                        {!invalid && <Button size="sm" variant="primary" onClick={requestSave}>{t('pages.settings.retrySave')}</Button>}
+                      </div>
+                    )} />
+                  )}
                   <div className="inb-roles">
                     <VerticalTabs
                       items={tabItems}
@@ -83,11 +130,13 @@ export default function SettingsPage() {
                     />
                   </div>
 
-                  <Card style={{ minHeight: 450 }}>
-                    <div className="qd-page-swap" key={activeSlug}>
-                      {categoryBody}
-                    </div>
-                  </Card>
+                  {(available || activeSlug === 'notifications') && (
+                    <Card style={{ minHeight: 450 }}>
+                      <div className="qd-page-swap" key={activeSlug}>
+                        {categoryBody}
+                      </div>
+                    </Card>
+                  )}
                 </div>
               </div>
             )}

@@ -4,48 +4,53 @@ package main
 
 import (
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
+
+	"github.com/jaywehosl/qd/internal/qcli/windivert"
 )
 
 var (
 	procNotifyRouteChange2      = iphlpapi.NewProc("NotifyRouteChange2")
 	procNotifyIpInterfaceChange = iphlpapi.NewProc("NotifyIpInterfaceChange")
 	procCancelMibChangeNotify2  = iphlpapi.NewProc("CancelMibChangeNotify2")
+	routeCallback               = syscall.NewCallback(routeChanged)
+	watchers                    sync.Map
+	watcherID                   atomic.Uintptr
 )
 
 type routeWatcher struct {
+	id      uintptr
 	changed chan struct{}
-
-	mu       sync.Mutex
-	handles  []syscall.Handle
-	callback uintptr
-	closed   bool
+	monitor *windivert.Monitor
+	handles []syscall.Handle
+	close   sync.Once
 }
 
 func watchRoutes() (*routeWatcher, error) {
-	w := &routeWatcher{changed: make(chan struct{}, 1)}
-	w.callback = syscall.NewCallback(w.onChange)
-
-	var routeHandle, ifaceHandle syscall.Handle
-	if r, _, err := procNotifyRouteChange2.Call(
-		afUnspec, w.callback, 0, 0, uintptr(unsafe.Pointer(&routeHandle))); r != 0 {
-		return nil, err
+	w := &routeWatcher{id: watcherID.Add(1), changed: make(chan struct{}, 1), monitor: capture.Load()}
+	watchers.Store(w.id, w)
+	for _, proc := range []*syscall.LazyProc{procNotifyRouteChange2, procNotifyIpInterfaceChange} {
+		var handle syscall.Handle
+		code, _, _ := proc.Call(afUnspec, routeCallback, w.id, 0, uintptr(unsafe.Pointer(&handle)))
+		if code != 0 {
+			w.Close()
+			return nil, syscall.Errno(code)
+		}
+		w.handles = append(w.handles, handle)
 	}
-	if r, _, err := procNotifyIpInterfaceChange.Call(
-		afUnspec, w.callback, 0, 0, uintptr(unsafe.Pointer(&ifaceHandle))); r != 0 {
-		procCancelMibChangeNotify2.Call(uintptr(routeHandle))
-		return nil, err
-	}
-
-	w.handles = []syscall.Handle{routeHandle, ifaceHandle}
 	return w, nil
 }
 
-func (w *routeWatcher) onChange(_ uintptr, _ uintptr, _ uintptr) uintptr {
-	select {
-	case w.changed <- struct{}{}:
-	default:
+func routeChanged(id, _, _ uintptr) uintptr {
+	if held, ok := watchers.Load(id); ok {
+		w := held.(*routeWatcher)
+		w.monitor.Changed()
+		select {
+		case w.changed <- struct{}{}:
+		default:
+		}
 	}
 	return 0
 }
@@ -53,15 +58,12 @@ func (w *routeWatcher) onChange(_ uintptr, _ uintptr, _ uintptr) uintptr {
 func (w *routeWatcher) Changed() <-chan struct{} { return w.changed }
 
 func (w *routeWatcher) Close() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.closed {
-		return nil
-	}
-	w.closed = true
-	for _, h := range w.handles {
-		procCancelMibChangeNotify2.Call(uintptr(h))
-	}
-	w.handles = nil
+	w.close.Do(func() {
+		watchers.Delete(w.id)
+		for _, handle := range w.handles {
+			procCancelMibChangeNotify2.Call(uintptr(handle))
+		}
+		w.handles = nil
+	})
 	return nil
 }

@@ -27,7 +27,7 @@ export function VersionPill({ version }: { version?: string }) {
     const msg = await run();
     setChecking(false);
     if (!msg?.success) {
-      toast.error(msg?.msg || t('client.update.failed'));
+      toast.error(msg?.code || msg?.msg || t('client.update.failed'));
       return;
     }
     if (!msg.obj?.status) {

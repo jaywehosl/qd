@@ -12,7 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/qdcrypt"
+	"github.com/jaywehosl/qd/internal/store"
 )
 
 const prefsKey = "panel.prefs"
@@ -39,7 +41,7 @@ func (a *API) extraRoutes(mux *http.ServeMux) {
 }
 
 func (a *API) serverStatus(w http.ResponseWriter, r *http.Request) {
-	health := a.fleet.Health()
+	health := a.fleet.readHealth()
 	online := 0
 	first := 0
 	for _, h := range health {
@@ -87,27 +89,15 @@ func (a *API) serverStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) entrypointsList(w http.ResponseWriter, r *http.Request) {
-	body, err := a.fleet.Read("entrypoints.list", nil)
+	view, err := a.view()
 	if err != nil {
 		sendFail(w, err)
 		return
 	}
-
-	var rows []struct {
-		ID     int    `json:"id"`
-		NodeID int    `json:"nodeId"`
-		Port   int    `json:"port"`
-		Remark string `json:"remark"`
-		Enable bool   `json:"enable"`
-	}
-	if err := json.Unmarshal(body, &rows); err != nil {
-		sendFail(w, err)
-		return
-	}
-
+	rows := view.Entrypoints
 	names := map[int]string{}
 	exits := map[int]bool{}
-	for _, n := range a.fleet.Nodes() {
+	for _, n := range view.Nodes {
 		names[n.ID] = n.Tag
 		exits[n.ID] = n.Role == "egress"
 	}
@@ -122,7 +112,7 @@ func (a *API) entrypointsList(w http.ResponseWriter, r *http.Request) {
 			label = e.Remark
 		}
 		out = append(out, map[string]any{
-			"id": e.ID, "tag": label, "port": e.Port, "nodeId": e.NodeID, "enable": e.Enable,
+			"id": e.ID, "uid": e.UID, "editBase": view.EditBase, "tag": label, "port": e.Port, "nodeId": e.NodeID, "enable": e.Enable,
 		})
 	}
 	sendOK(w, out)
@@ -151,13 +141,42 @@ func (a *API) prefsMap() map[string]any {
 	return out
 }
 
+func checkSettings(s store.NetworkSettings, patch map[string]any) error {
+	expected, _ := patch["expected"].(map[string]any)
+	delete(patch, "expected")
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	var current map[string]any
+	if err = json.Unmarshal(raw, &current); err != nil {
+		return err
+	}
+	for _, key := range networkKeys {
+		value, changed := patch[key]
+		if !changed || key == "clientReleases" {
+			continue
+		}
+		old, known := expected[key]
+		if !known || old == nil || value == nil {
+			return fault.WithSubject(fault.Errorf(fault.Changed, "reload settings before changing %s", key), key)
+		}
+		if old != current[key] && value != current[key] {
+			return fault.WithSubject(fault.Errorf(fault.Changed, "setting %s changed on another device", key), key)
+		}
+	}
+	if name, ok := patch["echName"].(string); ok && strings.TrimSpace(name) != "" && s.ECHSecret == "" {
+		patch["echSecret"] = freshSecret()
+	}
+	return nil
+}
+
 func (a *API) settings(w http.ResponseWriter, r *http.Request) {
 	current := map[string]any{"pageSize": 50, "expireDiff": 3}
 	for k, v := range a.prefsMap() {
 		current[k] = v
 	}
 
-	echSecret, echKnown := "", false
 	if body, err := a.fleet.Read("network.settings", nil); err == nil {
 		var network map[string]any
 		if json.Unmarshal(body, &network) == nil {
@@ -166,19 +185,11 @@ func (a *API) settings(w http.ResponseWriter, r *http.Request) {
 					current[key] = v
 				}
 			}
-			echSecret, _ = network["echSecret"].(string)
-			echKnown = true
+			current["networkAvailable"] = true
 		}
-	}
-	needSecret := func() bool {
-		name, _ := current["echName"].(string)
-		return echKnown && name != "" && echSecret == ""
 	}
 
 	updating := r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/update")
-	if !updating && needSecret() {
-		a.write("network.settings.save", map[string]any{"echSecret": freshSecret()})
-	}
 
 	if updating {
 		var patch map[string]any
@@ -207,13 +218,11 @@ func (a *API) settings(w http.ResponseWriter, r *http.Request) {
 			current[key] = v
 			delete(patch, key)
 		}
-		if needSecret() {
-			network["echSecret"] = freshSecret()
-		}
 		if len(network) > 0 {
-			written, err := a.write("network.settings.save", network)
+			network["expected"] = patch["expected"]
+			written, err := a.write(r, "network.settings.save", network)
 			if err != nil {
-				sendFail(w, err)
+				sendFailWith(w, err, written)
 				return
 			}
 			for _, one := range written {
@@ -221,7 +230,7 @@ func (a *API) settings(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				current["restartMoved"] = one.Moved
-				if took, why := a.fleet.Settled(network, settleWait); took {
+				if took, why := a.fleet.Settled(written, settleWait); took {
 					current["applied"] = true
 				} else {
 					current["applied"] = false
@@ -231,13 +240,15 @@ func (a *API) settings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		local := map[string]any{}
+		localChange := false
 		for _, key := range localPrefs {
 			if v, carried := patch[key]; carried {
 				current[key] = v
+				localChange = true
 			}
 			local[key] = current[key]
 		}
-		if a.prefs != nil {
+		if localChange && a.prefs != nil {
 			blob, _ := json.Marshal(local)
 			if err := a.prefs.SetValue(prefsKey, string(blob)); err != nil {
 				sendFail(w, err)
@@ -250,14 +261,14 @@ func (a *API) settings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) onlines(w http.ResponseWriter, r *http.Request) {
-	rows, _, err := a.readClients()
-	if err != nil {
-		sendFail(w, err)
+	view := a.readClients()
+	if view.err != nil {
+		sendFail(w, view.err)
 		return
 	}
 
 	tags := []string{}
-	for _, row := range rows {
+	for _, row := range view.rows {
 		if online(row) {
 			tags = append(tags, textOf(row["tag"]))
 		}
@@ -267,7 +278,7 @@ func (a *API) onlines(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) lastOnline(w http.ResponseWriter, r *http.Request) {
-	rows, _, err := a.readClients()
+	view, err := a.view()
 	if err != nil {
 		sendFail(w, err)
 		return
@@ -275,31 +286,32 @@ func (a *API) lastOnline(w http.ResponseWriter, r *http.Request) {
 
 	live := a.sessions()
 	out := map[string]int64{}
-	for _, row := range rows {
-		if seen := live[qdcrypt.SessionID(textOf(row["uuid"]))]; seen.LastSeen > 0 {
-			out[textOf(row["tag"])] = seen.LastSeen
+	for _, row := range view.Clients {
+		if seen := live[qdcrypt.SessionID(row.UUID)]; seen.LastSeen > 0 {
+			out[row.Tag] = seen.LastSeen
 		}
 	}
 	sendOK(w, out)
 }
 
 func (a *API) Live() map[string]any {
-	out := map[string]any{"nodes": a.nodeRowsWithCounts(), "revision": a.revision.Load()}
+	nodes, revision, signature := a.nodeRowsWithCounts()
+	out := map[string]any{"nodes": nodes, "revision": revision, "configuration": signature}
 
-	clients, _, err := a.readClients()
-	if err != nil {
+	view := a.readClients()
+	if view.err != nil {
 		return out
 	}
 
 	onlineTags := []string{}
-	stats := make([]map[string]any, 0, len(clients))
-	for _, row := range clients {
+	stats := make([]map[string]any, 0, len(view.rows))
+	for _, row := range view.rows {
 		tag := textOf(row["tag"])
 		if online(row) {
 			onlineTags = append(onlineTags, tag)
 		}
 
-		stat := map[string]any{"tag": tag, "enable": row["enable"], "expiryAt": row["expiryAt"]}
+		stat := map[string]any{"tag": tag, "uid": row["uid"], "enable": row["enable"], "expiryAt": row["expiryAt"]}
 		if traffic, ok := row["traffic"].(map[string]any); ok {
 			for field, v := range traffic {
 				stat[field] = v
@@ -310,34 +322,8 @@ func (a *API) Live() map[string]any {
 	sort.Strings(onlineTags)
 
 	out["traffic"] = map[string]any{"onlineClients": onlineTags}
-	out["client_stats"] = map[string]any{"clients": stats}
+	out["client_stats"] = map[string]any{"clients": stats, "sessionsKnown": view.sessionsKnown}
 	return out
-}
-
-type entryView struct {
-	rows []map[string]any
-	err  error
-}
-
-func (a *API) entrypoints() ([]map[string]any, error) {
-	held := a.cache.get("entrypoints", func() any {
-		rows, err := a.buildEntrypoints()
-		return entryView{rows: rows, err: err}
-	}).(entryView)
-	return held.rows, held.err
-}
-
-func (a *API) buildEntrypoints() ([]map[string]any, error) {
-	body, err := a.fleet.Read("entrypoints.list", nil)
-	if err != nil {
-		return nil, err
-	}
-
-	var rows []map[string]any
-	if err := json.Unmarshal(body, &rows); err != nil {
-		return nil, err
-	}
-	return rows, nil
 }
 
 const themeKey = "panel.theme"

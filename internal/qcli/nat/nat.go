@@ -19,6 +19,7 @@ type NAT struct {
 
 	portV4 [1 << 16]atomic.Uint32
 	portV6 [1 << 16]atomic.Pointer[[16]byte]
+	peers  udpPeers
 }
 
 func New(assigned []netip.Addr) *NAT {
@@ -64,19 +65,27 @@ func (n *NAT) applyV4(pkt []byte, outbound bool) {
 	if !n.haveV4 || len(pkt) < 20 {
 		return
 	}
+	head := int(pkt[0]&15) * 4
+	if head < 20 || head > len(pkt) {
+		return
+	}
 
 	if outbound {
 		src := [4]byte(pkt[12:16])
 		if port, ok := udpPort(pkt, 4, 0); ok {
-			if from := binary.BigEndian.Uint32(src[:]); n.portV4[port].Load() != from {
-				n.portV4[port].Store(from)
+			from := binary.BigEndian.Uint32(src[:])
+			slot := &n.portV4[port]
+			if slot.Load() == 0 {
+				slot.CompareAndSwap(0, from)
 			}
+			n.peers.remember(pkt, port, netip.AddrFrom4(src), slot.Load() == from)
 		}
 		if src == n.assignedV4 {
 			return
 		}
 		if held := n.realV4.Load(); held == nil || *held != src {
-			n.realV4.Store(&src)
+			copySrc := src
+			n.realV4.Store(&copySrc)
 		}
 		copy(pkt[12:16], n.assignedV4[:])
 		fixIPv4Header(pkt)
@@ -89,11 +98,13 @@ func (n *NAT) applyV4(pkt []byte, outbound bool) {
 	}
 	var real [4]byte
 	from := uint32(0)
-	if port, ok := n.portOfV4(pkt); ok {
+	flow, port, quoted, ok := udpReply(pkt, 4, head)
+	if ok {
 		from = n.portV4[port].Load()
 	}
 	if from != 0 {
 		binary.BigEndian.PutUint32(real[:], from)
+		real = n.peers.resolve(flow, port, quoted, netip.AddrFrom4(real)).As4()
 	} else if held := n.realV4.Load(); held != nil {
 		real = *held
 	} else {
@@ -110,15 +121,24 @@ func (n *NAT) applyV4(pkt []byte, outbound bool) {
 	}
 }
 
-func (n *NAT) portOfV4(pkt []byte) (uint16, bool) {
-	if pkt[9] != 1 {
-		return udpPort(pkt, 4, 2)
+func udpReply(pkt []byte, ver, head int) ([]byte, uint16, bool, bool) {
+	if ver == 4 && pkt[9] == 1 || ver == 6 && pkt[6] == 58 {
+		msg := pkt[head:]
+		if len(msg) < 8 {
+			return nil, 0, false, false
+		}
+		if ver == 4 && (msg[0] != 3 && msg[0] != 11 && msg[0] != 12) {
+			return nil, 0, false, false
+		}
+		if ver == 6 && (msg[0] < 1 || msg[0] > 4) {
+			return nil, 0, false, false
+		}
+		inner := msg[8:]
+		port, ok := udpPort(inner, ver, 0)
+		return inner, port, true, ok
 	}
-	msg := pkt[int(pkt[0]&0x0F)*4:]
-	if len(msg) < 28+8 || (msg[0] != 3 && msg[0] != 11 && msg[0] != 12) {
-		return 0, false
-	}
-	return udpPort(msg[8:], 4, 0)
+	port, ok := udpPort(pkt, ver, 2)
+	return pkt, port, false, ok
 }
 
 func udpPort(pkt []byte, ver int, at int) (uint16, bool) {
@@ -132,7 +152,7 @@ func udpPort(pkt []byte, ver int, at int) (uint16, bool) {
 	} else if len(pkt) >= 40 {
 		proto = pkt[6]
 	}
-	if proto != 17 || head < 20 || len(pkt) < head+4 {
+	if proto != 17 || head < 20 || len(pkt) < head+4 || int(pkt[0]>>4) != ver {
 		return 0, false
 	}
 	return binary.BigEndian.Uint16(pkt[head+at:]), true
@@ -144,11 +164,12 @@ func (n *NAT) fixQuoteV4(pkt []byte, real [4]byte) {
 		return
 	}
 	inner := msg[8:]
-	if [4]byte(inner[12:16]) != n.assignedV4 {
+	if inner[0]>>4 != 4 || inner[0]&15 < 5 || [4]byte(inner[12:16]) != n.assignedV4 {
 		return
 	}
 	copy(inner[12:16], real[:])
 	fixIPv4Header(inner)
+	fixL4(inner, 4, n.assignedV4[:], real[:])
 	msg[2], msg[3] = 0, 0
 	binary.BigEndian.PutUint16(msg[2:], ippkt.Checksum(msg))
 }
@@ -161,15 +182,19 @@ func (n *NAT) applyV6(pkt []byte, outbound bool) {
 	if outbound {
 		src := [16]byte(pkt[8:24])
 		if port, ok := udpPort(pkt, 6, 0); ok {
-			if held := n.portV6[port].Load(); held == nil || *held != src {
-				n.portV6[port].Store(&src)
+			slot := &n.portV6[port]
+			if slot.Load() == nil {
+				copySrc := src
+				slot.CompareAndSwap(nil, &copySrc)
 			}
+			n.peers.remember(pkt, port, netip.AddrFrom16(src), *slot.Load() == src)
 		}
 		if src == n.assignedV6 {
 			return
 		}
 		if held := n.realV6.Load(); held == nil || *held != src {
-			n.realV6.Store(&src)
+			copySrc := src
+			n.realV6.Store(&copySrc)
 		}
 		copy(pkt[8:24], n.assignedV6[:])
 		fixL4(pkt, 6, src[:], n.assignedV6[:])
@@ -180,9 +205,10 @@ func (n *NAT) applyV6(pkt []byte, outbound bool) {
 		return
 	}
 	held := n.realV6.Load()
-	if port, ok := udpPort(pkt, 6, 2); ok {
+	if flow, port, quoted, ok := udpReply(pkt, 6, 40); ok {
 		if from := n.portV6[port].Load(); from != nil {
-			held = from
+			real := n.peers.resolve(flow, port, quoted, netip.AddrFrom16(*from)).As16()
+			held = &real
 		}
 	}
 	if held == nil || *held == n.assignedV6 {
@@ -197,14 +223,15 @@ func (n *NAT) applyV6(pkt []byte, outbound bool) {
 
 func (n *NAT) fixQuoteV6(pkt []byte, real [16]byte) {
 	msg := pkt[40:]
-	if len(msg) < 48 || (msg[0] != 1 && msg[0] != 3) {
+	if len(msg) < 48 || msg[0] < 1 || msg[0] > 4 {
 		return
 	}
 	inner := msg[8:]
-	if [16]byte(inner[8:24]) != n.assignedV6 {
+	if inner[0]>>4 != 6 || [16]byte(inner[8:24]) != n.assignedV6 {
 		return
 	}
 	copy(inner[8:24], real[:])
+	fixL4(inner, 6, n.assignedV6[:], real[:])
 	msg[2], msg[3] = 0, 0
 	binary.BigEndian.PutUint16(msg[2:], ippkt.Checksum6(pkt))
 }

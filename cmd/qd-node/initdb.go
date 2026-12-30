@@ -3,11 +3,14 @@
 package main
 
 import (
+	"bufio"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -17,6 +20,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/jaywehosl/qd/internal/clientstate"
 	"github.com/jaywehosl/qd/internal/netstate"
 	"github.com/jaywehosl/qd/internal/qdcrypt"
@@ -25,6 +29,8 @@ import (
 )
 
 type initOptions struct {
+	joinStdin  bool
+	firstStdin bool
 	networkKey string
 	port       int
 	address    string
@@ -52,7 +58,26 @@ type initOptions struct {
 var typedTag = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 
 func runInit(dbPath, iface string, opts initOptions) error {
-	first := opts.networkKey == ""
+	var temporary string
+	if opts.firstStdin && (opts.joinStdin || opts.nodeID != 1 || opts.groupTag == "") {
+		return errors.New("invalid first node options")
+	}
+	if opts.joinStdin || opts.firstStdin {
+		if opts.networkKey != "" || opts.adminUUID != "" || opts.nodeUUID != "" || opts.nodeID <= 0 {
+			return errors.New("conflicting join options")
+		}
+		input := bufio.NewScanner(io.LimitReader(os.Stdin, 1024))
+		for _, field := range []*string{&opts.networkKey, &opts.nodeUUID, &opts.adminUUID, &temporary} {
+			if !input.Scan() || input.Text() == "" {
+				return errors.New("incomplete join credentials")
+			}
+			*field = input.Text()
+		}
+		if id, err := uuid.Parse(temporary); err != nil || id == uuid.Nil || id.String() != temporary {
+			return errors.New("invalid temporary identity")
+		}
+	}
+	first := opts.networkKey == "" || opts.firstStdin
 
 	if opts.port < 1 || opts.port > 65535 {
 		return fmt.Errorf("port %d is outside 1..65535", opts.port)
@@ -84,7 +109,7 @@ func runInit(dbPath, iface string, opts initOptions) error {
 		}
 	}
 
-	if !first {
+	if !first || opts.firstStdin {
 		if _, err := hex.DecodeString(opts.networkKey); err != nil || len(opts.networkKey) != qdcrypt.KeySize*2 {
 			return fmt.Errorf("the network key must be %d hex characters", qdcrypt.KeySize*2)
 		}
@@ -118,7 +143,7 @@ func runInit(dbPath, iface string, opts initOptions) error {
 	now := time.Now().UnixMilli()
 
 	key := opts.networkKey
-	if first {
+	if first && !opts.firstStdin {
 		key, err = db.NetworkKey(now)
 		if err != nil {
 			return err
@@ -160,13 +185,17 @@ func runInit(dbPath, iface string, opts initOptions) error {
 	}
 
 	node := netstate.Node{
-		Tag:     tag,
-		Address: address,
-		Port:    opts.port,
-		Role:    role,
-		Enable:  true,
-		UUID:    nodeUUID,
-		NATSlot: opts.natSlot,
+		UID:       temporary,
+		Tag:       tag,
+		Address:   address,
+		Port:      opts.port,
+		Role:      role,
+		Enable:    true,
+		UUID:      nodeUUID,
+		NATSlot:   opts.natSlot,
+		Authority: opts.authority,
+		CertPath:  opts.certPath,
+		KeyPath:   opts.keyPath,
 	}
 	nodeID := opts.nodeID
 	if nodeID > 0 {
@@ -182,11 +211,18 @@ func runInit(dbPath, iface string, opts initOptions) error {
 		node.ID = nodeID
 	}
 
-	if saved, err := db.Nodes(); err == nil {
-		for _, n := range saved {
-			if n.ID == node.ID {
-				node.NATSlot = n.NATSlot
+	saved, err := db.Nodes()
+	if err != nil {
+		return err
+	}
+	var bootstrapUID string
+	for _, n := range saved {
+		if n.ID == node.ID {
+			node.NATSlot = n.NATSlot
+			if !first {
+				bootstrapUID = n.UID
 			}
+			break
 		}
 	}
 
@@ -230,17 +266,18 @@ func runInit(dbPath, iface string, opts initOptions) error {
 	}
 
 	if err := writeConfig(opts.configAt, nodeConfig{
-		DB:        dbPath,
-		Authority: opts.authority,
-		Cert:      opts.certPath,
-		Key:       opts.keyPath,
-		ID:        node.ID,
-		UUID:      nodeUUID,
-		Tag:       node.Tag,
-		Role:      string(role),
-		Address:   address,
-		Port:      opts.port,
-		NAT:       qsrv.NATSlot(node.NATSlot).String(),
+		DB:           dbPath,
+		Authority:    opts.authority,
+		Cert:         opts.certPath,
+		Key:          opts.keyPath,
+		ID:           node.ID,
+		UUID:         nodeUUID,
+		BootstrapUID: bootstrapUID,
+		Tag:          node.Tag,
+		Role:         string(role),
+		Address:      address,
+		Port:         opts.port,
+		NAT:          qsrv.NATSlot(node.NATSlot).String(),
 	}); err != nil {
 		return err
 	}
@@ -267,6 +304,26 @@ func runInit(dbPath, iface string, opts initOptions) error {
 }
 
 func selfUUIDPath(dbPath string) string { return dbPath + ".self" }
+
+func verifyRetirement() bool {
+	var proof struct {
+		ID                int
+		UID, Ref, Network string
+	}
+	if json.NewDecoder(io.LimitReader(os.Stdin, 2048)).Decode(&proof) != nil {
+		return false
+	}
+	conf, err := readConfig(configPath)
+	if err != nil || conf.DB != "/var/lib/qd/node.db" || conf.ID != proof.ID || conf.UUID == "" || conf.UUID != readSelfUUID(conf.DB) {
+		return false
+	}
+	db, err := store.OpenRead(conf.DB)
+	if err != nil {
+		return false
+	}
+	defer db.Close()
+	return db.RetirementMatches(proof.ID, proof.UID, conf.UUID, proof.Ref, proof.Network)
+}
 
 func writeSelfUUID(dbPath, uuid string) error {
 	return os.WriteFile(selfUUIDPath(dbPath), []byte(uuid+"\n"), 0o600)

@@ -5,12 +5,13 @@ import type { AxiosError, AxiosRequestConfig, AxiosResponse } from 'axios';
 import { getMessage } from './messageBus';
 import { saveOnPhone } from '@/lib/phone';
 
-type RespEnvelope = { success?: unknown; msg?: unknown; obj?: unknown };
+type RespEnvelope = { success?: unknown; msg?: unknown; obj?: unknown; code?: unknown };
 
 export class Msg<T = unknown> {
   success: boolean;
   msg: string;
   obj: T | null;
+  code?: string;
 
   constructor(success: boolean = false, msg: string = '', obj: T | null = null) {
     this.success = success;
@@ -34,7 +35,7 @@ export class HttpUtil {
       return;
     }
     const messageType = msg.success ? 'success' : 'error';
-    getMessage()[messageType](msg.msg);
+    getMessage()[messageType](msg.code && /^C\d{3}$/.test(msg.code) ? msg.code : msg.msg);
   }
 
   static _respToMsg(resp: AxiosResponse | undefined): Msg {
@@ -47,7 +48,9 @@ export class HttpUtil {
     }
     if (typeof data === 'object' && 'success' in (data as object)) {
       const d = data as RespEnvelope;
-      return new Msg(Boolean(d.success), typeof d.msg === 'string' ? d.msg : '', d.obj ?? null);
+      const msg = new Msg(Boolean(d.success), typeof d.msg === 'string' ? d.msg : '', d.obj ?? null);
+      if (typeof d.code === 'string') msg.code = d.code;
+      return msg;
     }
     return typeof data === 'object' ? (data as Msg) : new Msg(false, 'unknown data:', data);
   }

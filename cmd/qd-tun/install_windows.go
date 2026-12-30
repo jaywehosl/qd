@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/jaywehosl/qd/internal/clientstate"
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/update"
 )
 
@@ -152,7 +153,7 @@ func settleUpdate(db *clientstate.DB) {
 		return
 	}
 	if os.Remove(exe+".bad") == nil {
-		db.Notify("error", "The update didn't start, so the previous version is back.", time.Now().UnixMilli())
+		db.Notify("error", string(fault.Reverted), time.Now().UnixMilli())
 	}
 	go func() {
 		for i := 0; i < 12; i++ {

@@ -4,14 +4,16 @@ import { CopyOutlined, DownOutlined } from '@ant-design/icons';
 
 import { Button, Dialog, Tag, Tooltip, TooltipProvider } from '@/components/ds';
 import { getMessage } from '@/utils/messageBus';
-import { ClipboardManager, HttpUtil, IntlUtil, SizeFormatter } from '@/utils';
-import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { ClipboardManager, IntlUtil, SizeFormatter } from '@/utils';
+import { useFormSeed } from '@/hooks/useFormSeed';
+import { useClientAction } from './useClientAction';
+import { useCompactAdmin } from '@/hooks/useMediaQuery';
 import { useNodesQuery } from '@/api/queries/useNodesQuery';
 import type { ClientRecord } from '@/hooks/useClients';
 interface ClientInfoModalProps {
   open: boolean;
   client: ClientRecord | null;
-  isOnline: boolean;
+  isOnline: boolean | null;
   onChanged: () => void;
   onOpenChange: (open: boolean) => void;
   actions?: { edit: () => void; reset: () => void; remove: () => void };
@@ -28,7 +30,7 @@ export default function ClientInfoModal({
   const { t } = useTranslation();
   const message = getMessage();
   const { nodes } = useNodesQuery();
-  const { isMobile } = useMediaQuery();
+  const isMobile = useCompactAdmin();
 
   const nodeName = useMemo(() => {
     const byId = new Map<number, string>();
@@ -52,15 +54,8 @@ export default function ClientInfoModal({
 
   const expiryLabel = (ts?: number) => (ts ? IntlUtil.formatDate(ts) : '∞');
 
-  async function act(path: string, body: Record<string, unknown>) {
-    if (!client) return;
-    await HttpUtil.post(path, { clientId: client.id, ...body });
-    onChanged();
-  }
-  const onDevice = (action: 'block' | 'forget', fingerprint: string, blocked: boolean) =>
-    act(`/panel/api/clients/devices/${action}`, { fingerprint, blocked });
-  const onAddress = (ip: string) => act('/panel/api/clients/addresses/forget', { ip });
-  const onExit = (nodeId: number) => act('/panel/api/clients/exits/forget', { nodeId });
+  const scope = [client?.uid, client?.editBase, client?.id].join('|');
+  const { asking, busy, confirm } = useClientAction(open, scope, onChanged);
 
   async function copyValue(text: string) {
     if (!text) return;
@@ -70,6 +65,7 @@ export default function ClientInfoModal({
 
   function presenceTag(row: ClientRecord) {
     const now = Date.now();
+    if (isOnline === null) return { tone: 'neutral' as const, label: t('pages.clients.statusUnknown'), title: '' };
     if (row.enable && isOnline) {
       const since = row.onlineSince || row.lastConnect || 0;
       const label = since > 0
@@ -80,11 +76,11 @@ export default function ClientInfoModal({
     const last = row.lastConnect || 0;
     const label = last > 0
       ? t('pages.clients.offlineFor', { value: spanText(now - last) })
-      : t('pages.clients.neverConnected');
+      : t(row.traffic === null ? 'pages.clients.offline' : 'pages.clients.neverConnected');
     return { tone: 'neutral' as const, label, title: dateLabel(last) };
   }
 
-  const devices = client?.devices ?? [];
+  const devices = useMemo(() => client?.devices ?? [], [client?.devices]);
   const ipLog = client?.addresses ?? [];
   const exitLog = client?.exits ?? [];
 
@@ -106,48 +102,15 @@ export default function ClientInfoModal({
 
   const [shown, setShown] = useState<'devices' | 'ips' | 'exits' | null>(null);
 
-  const [asking, setAsking] = useState<string | null>(null);
-  const [wasOpen, setWasOpen] = useState(open);
-  if (open !== wasOpen) {
-    setWasOpen(open);
-    if (open) {
-      setShown(null);
-      setAsking(null);
-    }
-  }
+  useFormSeed(open, client?.uid || '', () => setShown(null));
 
-  const confirmDevice = (action: 'block' | 'forget', print: string, blocked: boolean) => {
-    const key = `${action}:${print}`;
-    if (asking !== key) {
-      setAsking(key);
-      window.setTimeout(() => setAsking((held) => (held === key ? null : held)), 4000);
-      return;
-    }
-    setAsking(null);
-    void onDevice(action, print, blocked);
+  const confirmDevice = (action: 'block' | 'forget', fingerprint: string, blocked: boolean) => {
+    const key = action === 'forget' ? 'forget:' : blocked ? 'block:' : 'unblock:';
+    void confirm(key + fingerprint, client, 'devices/' + action, { fingerprint, blocked });
   };
 
-  const confirmAddress = (ip: string) => {
-    const key = `ip:${ip}`;
-    if (asking !== key) {
-      setAsking(key);
-      window.setTimeout(() => setAsking((held) => (held === key ? null : held)), 4000);
-      return;
-    }
-    setAsking(null);
-    void onAddress(ip);
-  };
-
-  const confirmExit = (nodeId: number) => {
-    const key = `exit:${nodeId}`;
-    if (asking !== key) {
-      setAsking(key);
-      window.setTimeout(() => setAsking((held) => (held === key ? null : held)), 4000);
-      return;
-    }
-    setAsking(null);
-    void onExit(nodeId);
-  };
+  const confirmAddress = (ip: string) => void confirm('ip:' + ip, client, 'addresses/forget', { ip });
+  const confirmExit = (nodeId: number) => void confirm('exit:' + nodeId, client, 'exits/forget', { nodeId });
 
   const fold = (key: 'devices' | 'ips' | 'exits', label: string, count: number) => (
     <button
@@ -184,7 +147,7 @@ export default function ClientInfoModal({
   const phoneBody = (c: ClientRecord) => {
     const used = (c.traffic?.up ?? 0) + (c.traffic?.down ?? 0);
     const p = presenceTag(c);
-    const state = !c.enable ? 'disabled' : isOnline ? 'online' : 'offline';
+    const state = !c.enable ? 'disabled' : isOnline === null ? 'unknown' : isOnline ? 'online' : 'offline';
     return (
       <div className="ms">
         <div className="ms-status">
@@ -195,7 +158,7 @@ export default function ClientInfoModal({
 
         <section className="ms-sec">
           <h4 className="ms-sec__title">{t('pages.clients.traffic')}</h4>
-          {row(t('pages.clients.used'), (
+          {row(t('pages.clients.used'), c.traffic === null ? '—' : (
             <>
               {SizeFormatter.sizeFormat(used)}
               <span className="ms-row__hint">↑ {SizeFormatter.sizeFormat(c.traffic?.up ?? 0)} ↓ {SizeFormatter.sizeFormat(c.traffic?.down ?? 0)}</span>
@@ -243,12 +206,12 @@ export default function ClientInfoModal({
                     <span className="ms-item__line is-mono">{[nodeName(d.nodeId), extra.ip].filter(Boolean).join(' · ')}</span>
                     <span className="ms-item__line">{t('pages.clients.lastSeen')}: {dateLabel(d.lastSeen)}</span>
                     <div className="ms-item__acts">
-                      <Button size="sm" onClick={() => confirmDevice('block', d.fingerprint, !extra.blocked)}>
-                        {ask(`block:${d.fingerprint}`, extra.blocked
+                      <Button size="sm" disabled={!!busy} onClick={() => confirmDevice('block', d.fingerprint, !extra.blocked)}>
+                        {ask((extra.blocked ? 'unblock:' : 'block:') + d.fingerprint, extra.blocked
                           ? t('pages.clients.unblockDevice', { defaultValue: 'Unblock' })
                           : t('pages.clients.blockDevice', { defaultValue: 'Block' }))}
                       </Button>
-                      <Button size="sm" danger onClick={() => confirmDevice('forget', d.fingerprint, false)}>
+                      <Button size="sm" danger disabled={!!busy} onClick={() => confirmDevice('forget', d.fingerprint, false)}>
                         {ask(`forget:${d.fingerprint}`, t('delete'))}
                       </Button>
                     </div>
@@ -264,7 +227,7 @@ export default function ClientInfoModal({
           ) : (
             <div className="ms-items">
               <div className="ms-item__acts">
-                <Button size="sm" danger onClick={() => confirmAddress('')}>
+                <Button size="sm" danger disabled={!!busy} onClick={() => confirmAddress('')}>
                   {ask('ip:', t('pages.clients.clearIpLog', { defaultValue: 'Clear the log' }))}
                 </Button>
               </div>
@@ -272,7 +235,7 @@ export default function ClientInfoModal({
                 <div key={`${e.ip}-${idx}`} className="ms-item">
                   <div className="ms-item__top">
                     <span className="ms-item__name is-mono">{e.ip}</span>
-                    <Button size="sm" variant="text" danger onClick={() => confirmAddress(e.ip)}>
+                    <Button size="sm" variant="text" danger disabled={!!busy} onClick={() => confirmAddress(e.ip)}>
                       {ask(`ip:${e.ip}`, t('delete'))}
                     </Button>
                   </div>
@@ -292,7 +255,7 @@ export default function ClientInfoModal({
                 <div key={e.nodeId} className="ms-item">
                   <div className="ms-item__top">
                     <span className="ms-item__name">{nodeName(e.nodeId)}</span>
-                    <Button size="sm" variant="text" danger onClick={() => confirmExit(e.nodeId)}>
+                    <Button size="sm" variant="text" danger disabled={!!busy} onClick={() => confirmExit(e.nodeId)}>
                       {ask(`exit:${e.nodeId}`, t('delete'))}
                     </Button>
                   </div>
@@ -324,15 +287,16 @@ export default function ClientInfoModal({
     <TooltipProvider>
       <Dialog
         open={open}
+        confirmLoading={!!busy}
         onOpenChange={(o) => !o && onOpenChange(false)}
         title={client ? (isMobile ? client.tag : `${t('pages.clients.clientInfo')} — ${client.tag}`) : t('pages.clients.clientInfo')}
         width={760}
         autoHeight
         footer={actions ? (
           <div className={isMobile ? 'ms-foot' : 'ci-foot'}>
-            <Button danger onClick={actions.remove}>{t('delete')}</Button>
-            <Button onClick={actions.reset}>{t('pages.inbounds.resetTraffic')}</Button>
-            <Button variant="primary" onClick={actions.edit}>{t('edit')}</Button>
+            <Button disabled={!!busy} danger onClick={actions.remove}>{t('delete')}</Button>
+            <Button disabled={!!busy} onClick={actions.reset}>{t('pages.inbounds.resetTraffic')}</Button>
+            <Button disabled={!!busy} variant="primary" onClick={actions.edit}>{t('edit')}</Button>
           </div>
         ) : null}
       >
@@ -426,19 +390,19 @@ export default function ClientInfoModal({
                     </span>
                     <span className="ci-row__actions">
                       <Button
-                        onClick={() => confirmDevice(
+                        disabled={!!busy} onClick={() => confirmDevice(
                           'block',
                           d.fingerprint,
                           !(d as { blocked?: boolean }).blocked,
                         )}
                       >
-                        {asking === `block:${d.fingerprint}`
+                        {asking === (d.blocked ? 'unblock:' : 'block:') + d.fingerprint
                           ? t('pages.clients.confirmShort', { defaultValue: 'Sure?' })
                           : (d as { blocked?: boolean }).blocked
                             ? t('pages.clients.unblockDevice', { defaultValue: 'Unblock' })
                             : t('pages.clients.blockDevice', { defaultValue: 'Block' })}
                       </Button>
-                      <Button danger onClick={() => confirmDevice('forget', d.fingerprint, false)}>
+                      <Button danger disabled={!!busy} onClick={() => confirmDevice('forget', d.fingerprint, false)}>
                         {asking === `forget:${d.fingerprint}`
                           ? t('pages.clients.confirmShort', { defaultValue: 'Sure?' })
                           : t('delete')}
@@ -461,7 +425,7 @@ export default function ClientInfoModal({
                     })}</Tag>
                   </span>
                   <span className="ci-row__actions">
-                    <Button danger onClick={() => confirmAddress('')}>
+                    <Button danger disabled={!!busy} onClick={() => confirmAddress('')}>
                       {asking === 'ip:'
                         ? t('pages.clients.confirmShort', { defaultValue: 'Sure?' })
                         : t('pages.clients.clearIpLog', { defaultValue: 'Clear the log' })}
@@ -477,7 +441,7 @@ export default function ClientInfoModal({
                       <Tag>{t('pages.clients.lastSeen')}: {dateLabel(e.lastOnline)}</Tag>
                     </span>
                     <span className="ci-row__actions">
-                      <Button danger onClick={() => confirmAddress(e.ip)}>
+                      <Button danger disabled={!!busy} onClick={() => confirmAddress(e.ip)}>
                         {asking === `ip:${e.ip}`
                           ? t('pages.clients.confirmShort', { defaultValue: 'Sure?' })
                           : t('delete')}
@@ -503,7 +467,7 @@ export default function ClientInfoModal({
                       <Tag>{t('pages.clients.lastSeen')}: {dateLabel(e.lastOnline)}</Tag>
                     </span>
                     <span className="ci-row__actions">
-                      <Button danger onClick={() => confirmExit(e.nodeId)}>
+                      <Button danger disabled={!!busy} onClick={() => confirmExit(e.nodeId)}>
                         {asking === `exit:${e.nodeId}`
                           ? t('pages.clients.confirmShort', { defaultValue: 'Sure?' })
                           : t('delete')}

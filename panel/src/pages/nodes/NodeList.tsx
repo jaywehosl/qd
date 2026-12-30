@@ -1,5 +1,6 @@
 import { unit } from '@/lib/unit';
-import { useMemo, useState } from 'react';
+import { faultText } from '@/lib/notice';
+import { useCallback, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -28,9 +29,11 @@ import {
 } from '@/components/ds';
 import { cellOf } from '@/components/ui';
 import { useHold } from '@/hooks/useHold';
+import { AdminSearch } from '@/components/ui/AdminSearch';
 import type { NodeRecord } from '@/api/queries/useNodesQuery';
 interface NodeListProps {
   nodes: NodeRecord[];
+  readOnly: boolean;
   loading?: boolean;
   isMobile?: boolean;
   onAdd: () => void;
@@ -54,7 +57,7 @@ function StatusDot({ status }: { status?: string }) {
   if (status === 'online') return <span className="online-dot" />;
   const color = status === 'offline'
     ? 'var(--color-error)'
-    : status === 'waiting' ? 'var(--color-warning)' : 'var(--text-3)';
+    : status === 'waiting' || status === 'joining' ? 'var(--color-warning)' : 'var(--text-3)';
   return <span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: color }} />;
 }
 
@@ -62,7 +65,7 @@ function StatusLabel({ status }: { status?: string }) {
   const { t } = useTranslation();
   const color = status === 'online'
     ? 'var(--color-success)'
-    : status === 'waiting' ? 'var(--color-warning)' : undefined;
+    : status === 'waiting' || status === 'joining' ? 'var(--color-warning)' : undefined;
   return (
     <span style={color ? { color } : undefined}>
       {t(`pages.nodes.statusValues.${status || 'unknown'}`)}
@@ -73,7 +76,7 @@ function StatusLabel({ status }: { status?: string }) {
 function dotOf(n: NodeRecord) {
   if (!n.enable) return 'disabled';
   if (n.status === 'online') return 'online';
-  if (n.status === 'waiting') return 'expiring';
+  if (n.status === 'waiting' || n.status === 'joining') return 'expiring';
   return 'depleted';
 }
 
@@ -102,6 +105,7 @@ function useRelativeTime() {
 
 export default function NodeList({
   nodes,
+  readOnly,
   isMobile = false,
   onAdd,
   onEdit,
@@ -112,17 +116,33 @@ export default function NodeList({
 }: NodeListProps) {
   const { t } = useTranslation();
   const relativeTime = useRelativeTime();
-  const published = useMemo(() => nodes.reduce((top, n) => Math.max(top, n.revision ?? 0), 0), [nodes]);
+  const published = useMemo(() => nodes.reduce((top, n) => n.online && !n.mismatch && !n.pendingUntil ?
+    Math.max(top, n.revision ?? 0) : top, 0), [nodes]);
+  const conflicts = useMemo(() => {
+    const seen = new Map<number, string>();
+    const result = new Set<number>();
+    for (const n of nodes) {
+      if (!n.online || n.mismatch || n.pendingUntil || !n.digest || n.revision === undefined) continue;
+      const previous = seen.get(n.revision);
+      if (previous && previous !== n.digest) result.add(n.revision);
+      seen.set(n.revision, n.digest);
+    }
+    return result;
+  }, [nodes]);
 
   const [showAddress, setShowAddress] = useState(false);
   const hold = useHold();
-  const [openedId, setOpenedId] = useState<number | null>(null);
+  const [openedUid, setOpenedUid] = useState<string>();
+  const [search, setSearch] = useState('');
+  const [issuesOnly, setIssuesOnly] = useState(false);
+  const role = useCallback((n: NodeRecord) => n.role === 'egress' ? t('pages.nodes.roleEgress')
+    : n.role === 'ingress' ? t('pages.nodes.roleIngress') : '—', [t]);
 
   const dataSource = useMemo<NodeRow[]>(
     () => nodes
       .map((n) => ({
         ...n,
-        url: `qd://${n.address}:${n.port}`,
+        url: `qd://${n.address?.includes(':') && !n.address.startsWith('[') ? '[' + n.address + ']' : n.address}:${n.port}`,
         key: n.id,
       }))
       .sort((a, b) => {
@@ -144,10 +164,10 @@ export default function NodeList({
               <Button size="sm" icon={<EditOutlined />} onClick={() => onEdit(record)} />
             </Tooltip>
             <Tooltip title={t('pages.nodes.syncNode', { defaultValue: 'Copy the network database onto this node' })}>
-              <Button size="sm" icon={<CloudSyncOutlined />} onClick={() => onSync(record)} />
+              <Button size="sm" icon={<CloudSyncOutlined />} disabled={!record.online || !!record.pendingUntil || !!record.busy} onClick={() => onSync(record)} />
             </Tooltip>
             <Tooltip title={t('delete')}>
-              <Button size="sm" className="row-delete" icon={<DeleteOutlined />} onClick={() => onDelete(record)} />
+              <Button size="sm" className="row-delete" disabled={readOnly} icon={<DeleteOutlined />} onClick={() => onDelete(record)} />
             </Tooltip>
           </div>
         );
@@ -159,7 +179,7 @@ export default function NodeList({
       accessorFn: (n: NodeRow) => (n.enable ? 1 : 0),
       header: () => t('pages.nodes.enable'),
       cell: ({ row }) => (
-        <Switch checked={!!row.original.enable} onChange={(v) => onToggleEnable(row.original, v)} />
+        <Switch aria-label={`${t('pages.nodes.enable')} · ${row.original.tag}`} disabled={readOnly} checked={!!row.original.enable} onChange={(v) => onToggleEnable(row.original, v)} />
       ),
     },
     {
@@ -202,7 +222,7 @@ export default function NodeList({
             <StatusDot status={record.status} />
             <StatusLabel status={record.status} />
             {record.lastError && (
-              <Tooltip title={record.lastError}>
+              <Tooltip title={faultText(record.code, t, record.lastError)}>
                 <ExclamationCircleOutlined style={{ color: 'var(--color-warning)' }} />
               </Tooltip>
             )}
@@ -219,16 +239,20 @@ export default function NodeList({
       id: 'role',
       accessorFn: (n: NodeRow) => ((n as { role?: string }).role === 'egress' ? 1 : 0),
       header: () => t('pages.nodes.role', { defaultValue: 'Role' }),
-      cell: ({ row }) => (row.original as { role?: string }).role || '-',
+      cell: ({ row }) => role(row.original),
     },
     {
       id: 'revision',
       accessorFn: (n: NodeRow) => n.appliedRevision || 0,
       header: () => t('pages.nodes.revision'),
       cell: ({ row }) => {
-        const applied = row.original.appliedRevision || 0;
-        if (!published) return <Tag>{applied || '—'}</Tag>;
-        if (!applied) return <Tag tone="warning">{t('pages.nodes.neverApplied')}</Tag>;
+        const n = row.original;
+        const applied = n.appliedRevision ?? n.revision ?? 0;
+        if (!n.online) return <Tag>{n.lastHeartbeat ? applied : '—'}</Tag>;
+        if (n.mismatch || conflicts.has(applied)) return <Tag tone="warning">{applied} · {n.digest?.slice(0, 8)}</Tag>;
+        if (n.pendingUntil || n.busy) return <Tag tone="warning">{t('pages.nodes.busy.' + (n.pendingUntil ? 'restore' : n.busy))}</Tag>;
+        if (n.restoreSplit && n.restore) return <Tag tone="warning">r{applied} · {t('pages.index.receipt.' + n.restore.state)}</Tag>;
+        if (!n.digest) return <Tag tone="warning">{t('pages.nodes.neverApplied')}</Tag>;
         if (applied >= published) return <Tag tone="success">{applied}</Tag>;
         return (
           <Tooltip title={t('pages.nodes.behindBy', { n: published - applied, current: published })}>
@@ -276,9 +300,19 @@ export default function NodeList({
         );
       },
     },
-  ], [t, showAddress, relativeTime, published, onToggleEnable, onProbe, onSync, onEdit, onDelete]);
+  ], [t, showAddress, relativeTime, published, conflicts, role, readOnly, onToggleEnable, onProbe, onSync, onEdit, onDelete]);
 
-  const opened = dataSource.find((n) => n.id === openedId) ?? null;
+  const opened = dataSource.find((n) => n.uid && n.uid === openedUid);
+  const query = search.trim().toLowerCase();
+  const issues = dataSource.filter((n) => !n.online || n.mismatch || n.pendingUntil || n.localCopy || n.restoreSplit || !n.digest ||
+    (n.revision ?? 0) < published || conflicts.has(n.revision ?? 0));
+  const visible = (issuesOnly ? issues : dataSource).filter((n) => !query ||
+    [n.tag, n.address, n.role, role(n)].some((value) => value?.toLowerCase().includes(query)));
+
+  function closeDetails() {
+    setOpenedUid(undefined);
+    setShowAddress(false);
+  }
 
   return (
     <TooltipProvider>
@@ -298,58 +332,73 @@ export default function NodeList({
         {isMobile ? (
           <>
             <div className="mc-head">
-              <span>{t('pages.nodes.totalNodes')}: {dataSource.length}</span>
+              <AdminSearch label={t('adminSearch.nodes')} value={search} onChange={setSearch} />
               <button type="button" className="mc-add" aria-label={t('pages.nodes.addNode')} onClick={onAdd}>
                 <PlusOutlined />
               </button>
             </div>
+            {(issuesOnly || issues.length > 0) && (
+              <div className="mc-results">
+                <span aria-live="polite">{t('pages.clients.showingCount', { shown: visible.length, total: dataSource.length })}</span>
+                <button type="button" aria-pressed={issuesOnly} onClick={() => setIssuesOnly(!issuesOnly)}>
+                  {t('adminSearch.issues')} · {issues.length}
+                </button>
+              </div>
+            )}
             <div className="mc-list">
-              {dataSource.length === 0 && (
+              {visible.length === 0 && (
                 <div className="card-empty">
                   <ClusterOutlined style={{ fontSize: 28, opacity: 0.5 }} />
                   <div>{t('noData')}</div>
                 </div>
               )}
-              {dataSource.map((record) => {
-                const applied = record.appliedRevision || 0;
-                const lagging = published > 0 && applied < published;
+              {visible.map((record) => {
+                const applied = record.appliedRevision ?? record.revision ?? 0;
+                const lagging = record.online && !record.mismatch && !record.pendingUntil && applied < published;
                 const ms = record.latencyMs || 0;
+                const task = record.pendingUntil ? 'restore' : record.busy;
+                const reason = record.lastError ? faultText(record.code, t, record.lastError)
+                  : task ? [t('pages.nodes.busy.' + task), record.actor].filter(Boolean).join(' · ')
+                  : record.restoreSplit && record.restore ? t('pages.index.receipt.' + record.restore.state)
+                  : record.localCopy || conflicts.has(applied) ? t('pages.nodes.different')
+                  : !record.digest ? t('pages.nodes.neverApplied')
+                  : lagging ? t('pages.nodes.behindBy', { n: published - applied, current: published }) : '';
                 return (
-                  <div key={record.id} className="mc is-tap" {...hold(() => setOpenedId(record.id), () => onEdit(record))}>
-                    <span className={`mc__dot is-${dotOf(record)}`} />
-                    <div className="mc__body">
-                      <span className="mc__name">{record.tag}</span>
-                      <span className="mc__sub">
-                        <span>{(record as { role?: string }).role || '-'}</span>
-                        {record.status === 'online' && <span>{formatUptime(record.uptimeSecs)}</span>}
-                        <span>{record.onlineCount || 0} / {record.clientCount || 0}</span>
-                        <span>{ms > 0 ? `${ms} ${unit('ms')}` : t(`pages.nodes.statusValues.${record.status || 'unknown'}`)}</span>
-                      </span>
-                      {lagging && (
-                        <span className="mc__note is-warning">
-                          {applied ? t('pages.nodes.behindBy', { n: published - applied, current: published }) : t('pages.nodes.neverApplied')}
+                  <div key={record.uid || record.id} className="mc">
+                    <button type="button" className="mc__open" {...hold(() => {
+                      setShowAddress(false);
+                      setOpenedUid(record.uid);
+                    }, () => onEdit(record))}>
+                      <span className={`mc__dot is-${dotOf(record)}`} />
+                      <span className="mc__body">
+                        <span className="mc__name">{record.tag}</span>
+                        <span className="mc__sub">
+                          <span>{role(record)}</span>
+                          {record.status === 'online' && <span>{formatUptime(record.uptimeSecs)}</span>}
+                          <span>{record.onlineCount || 0} / {record.clientCount || 0}</span>
+                          <span>{record.status === 'online' && ms > 0 ? `${ms} ${unit('ms')}` : t(`pages.nodes.statusValues.${record.status || 'unknown'}`)}</span>
+                          {record.online && <span>r{applied}</span>}
                         </span>
-                      )}
-                    </div>
-                    <span className="mc__end" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
-                      <Switch checked={!!record.enable} onChange={(v) => onToggleEnable(record, v)} />
-                    </span>
+                        {reason && <span className="mc__note is-warning">{reason}</span>}
+                      </span>
+                    </button>
+                    <span className="mc__end">{cellOf(columns, 'enable', record)}</span>
                   </div>
                 );
               })}
             </div>
             <Dialog
-              open={opened !== null}
-              onOpenChange={(o) => !o && setOpenedId(null)}
+              open={!!opened}
+              onOpenChange={(o) => !o && closeDetails()}
               title={opened?.tag ?? ''}
               autoHeight
               footer={opened && (
                 <div className="ms-foot">
-                  <Button danger onClick={() => { setOpenedId(null); onDelete(opened); }}>{t('delete')}</Button>
-                  <Button icon={<CloudSyncOutlined />} onClick={() => { setOpenedId(null); onSync(opened); }}>
+                  <Button danger disabled={readOnly} onClick={() => { closeDetails(); onDelete(opened); }}>{t('delete')}</Button>
+                  <Button icon={<CloudSyncOutlined />} disabled={!opened.online || !!opened.pendingUntil || !!opened.busy} onClick={() => { closeDetails(); onSync(opened); }}>
                     {t('pages.nodes.sync', { defaultValue: 'Sync' })}
                   </Button>
-                  <Button variant="primary" onClick={() => { setOpenedId(null); onEdit(opened); }}>{t('edit')}</Button>
+                  <Button variant="primary" onClick={() => { closeDetails(); onEdit(opened); }}>{t('edit')}</Button>
                 </div>
               )}
             >
@@ -364,12 +413,12 @@ export default function NodeList({
                     <span className="ms-status__state">{opened.enable ? t('enabled') : t('disabled')}</span>
                   </div>
                   {opened.lastError && (
-                    <div className="ms-error"><ExclamationCircleOutlined /> {opened.lastError}</div>
+                    <div className="ms-error"><ExclamationCircleOutlined /> {faultText(opened.code, t, opened.lastError)}</div>
                   )}
                   <section className="ms-sec">
                     <div className="ms-row">
                       <span className="ms-row__key">{t('pages.nodes.address')}</span>
-                      <span className="ms-row__val is-mono">
+                      <span className="ms-row__val is-mono is-wrap">
                         <span className={showAddress ? 'address-visible' : 'address-hidden'}>{opened.url}</span>
                       </span>
                       <button type="button" className="mc-icon" aria-label={t('pages.index.toggleIpVisibility')} onClick={() => setShowAddress(!showAddress)}>
@@ -378,7 +427,7 @@ export default function NodeList({
                     </div>
                     <div className="ms-row">
                       <span className="ms-row__key">{t('pages.nodes.role')}</span>
-                      <span className="ms-row__val">{(opened as { role?: string }).role || '-'}</span>
+                      <span className="ms-row__val">{role(opened)}</span>
                     </div>
                     <div className="ms-row">
                       <span className="ms-row__key">{t('pages.nodes.revision')}</span>
@@ -413,7 +462,7 @@ export default function NodeList({
             <DataTable<NodeRow>
               data={dataSource}
               columns={columns}
-              getRowId={(n) => String(n.id)}
+              getRowId={(n) => n.uid || String(n.id)}
               empty={
                 <>
                   <ClusterOutlined style={{ fontSize: 32, marginBottom: 8 }} />

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/update"
 )
 
@@ -18,26 +19,28 @@ const postponeKey = "updatePostpone"
 
 type offerAt struct {
 	Offer
-	endpoint string
+	endpoint  string
+	alternate string
+	revision  int
 }
 
-func (a *API) keepOffer(o *Offer, endpoint string) {
+func (a *API) keepOffer(o *Offer, endpoint, alternate string, revision int) {
 	a.upMu.Lock()
 	defer a.upMu.Unlock()
 	if a.fake != "" {
 		return
 	}
-	if o == nil || o.Version == "" || o.State == update.Current || !update.Older(update.Version, o.Version) {
+	if o == nil || !update.ValidTag(o.Version) || o.State == update.Current || !update.Older(update.Version, o.Version) {
 		a.offer = nil
 		return
 	}
-	a.offer = &offerAt{Offer: *o, endpoint: endpoint}
+	a.offer = &offerAt{Offer: *o, endpoint: endpoint, alternate: alternate, revision: revision}
 }
 
 func (a *API) updateState(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		if err := a.CheckAndUpdate(); err != nil && !errors.Is(err, ErrUpToDate) {
-			fail(w, err)
+			fail(w, fault.Fallback(err, fault.Update))
 			return
 		}
 	}
@@ -66,10 +69,13 @@ func (a *API) UpdateInfo() map[string]any {
 		"version": update.Version,
 		"build":   update.Kind,
 		"status":  a.upStatus,
-		"error":   a.upErr,
+		"error":   "",
 		"done":    a.upDone,
 		"total":   a.upTotal,
 		"failed":  a.upFailed,
+	}
+	if a.upErr != "" {
+		out["error"] = fault.Update
 	}
 	if a.offer != nil {
 		out["offer"] = a.offer.Offer
@@ -86,7 +92,18 @@ func (a *API) UpdateInfo() map[string]any {
 }
 
 func (a *API) CheckAndUpdate() error {
-	a.sweep()
+	a.upMu.Lock()
+	fake := a.fake != ""
+	a.upMu.Unlock()
+	if !fake {
+		n, err := a.probe(false, "")
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return fault.New(fault.Unreachable, "no entrypoint answered the update check")
+		}
+	}
 	return a.StartUpdate()
 }
 
@@ -106,9 +123,6 @@ func (a *API) StartUpdate() error {
 }
 
 func (a *API) runUpdate(o offerAt) {
-	open := func(name string) (io.ReadCloser, error) {
-		return a.platform.Wire().Open(o.endpoint, update.Path+o.Version+"/"+name)
-	}
 	tick := func(done, total int64) {
 		a.upMu.Lock()
 		a.upDone, a.upTotal = done, total
@@ -122,7 +136,7 @@ func (a *API) runUpdate(o offerAt) {
 	if fake {
 		err = fakeInstall(tick, corrupt)
 	} else {
-		err = a.platform.Install(o.Version, open, tick)
+		err = a.installOffer(o, tick)
 	}
 
 	a.upMu.Lock()
@@ -132,7 +146,7 @@ func (a *API) runUpdate(o offerAt) {
 		if errors.Is(err, update.ErrCorrupt) {
 			a.upFailed = "corrupt"
 		}
-		a.db.Notify("error", "The update to "+o.Version+" failed: "+err.Error(), time.Now().UnixMilli())
+		a.db.Notify("error", string(fault.Update), time.Now().UnixMilli())
 		return
 	}
 	a.upStatus = "installing"
@@ -151,6 +165,38 @@ func (a *API) runUpdate(o offerAt) {
 		}
 		a.upMu.Unlock()
 	})
+}
+
+func (a *API) installOffer(o offerAt, tick func(int64, int64)) error {
+	install := func(endpoint string) error {
+		wire := a.platform.Wire()
+		if wire == nil {
+			return fault.New(fault.Unreachable, "the update connection is unavailable")
+		}
+		open := func(name string) (io.ReadCloser, error) {
+			return wire.Open(endpoint, update.Path+o.Version+"/"+name)
+		}
+		return a.platform.Install(o.Version, open, tick)
+	}
+	err := install(o.endpoint)
+	if !update.Retryable(err) {
+		return err
+	}
+	if o.alternate == "" {
+		time.Sleep(time.Second)
+	}
+	a.upMu.Lock()
+	current := a.offer
+	a.upMu.Unlock()
+	if current == nil || current.Offer != o.Offer || current.revision != o.revision {
+		return err
+	}
+	endpoint := current.endpoint
+	if endpoint == o.endpoint && current.alternate != "" {
+		endpoint = current.alternate
+	}
+	tick(0, 0)
+	return install(endpoint)
 }
 
 const (
@@ -246,6 +292,7 @@ func (a *API) InstallRefused(why string) {
 	a.upMu.Lock()
 	if a.upStatus == "installing" {
 		a.upStatus, a.upErr = "", why
+		a.db.Notify("error", string(fault.Update), time.Now().UnixMilli())
 	}
 	a.upMu.Unlock()
 }

@@ -4,21 +4,37 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
+	"sync"
 	"time"
 
+	quic "github.com/quic-go/quic-go"
+
+	"github.com/jaywehosl/qd/internal/fault"
 	"github.com/jaywehosl/qd/internal/qsrv"
 	"github.com/jaywehosl/qd/internal/update"
 )
 
 func (d *Dialer) Ask(endpoint, op, auth string, body any, out any) error {
-	cc, sign, err := d.conn(endpoint)
-	if err != nil {
-		return err
+	for retry := op == "hello"; ; retry = false {
+		cc, err := d.conn(endpoint)
+		if err != nil {
+			return err
+		}
+		err = d.askOnce(cc, endpoint, op, auth, body, out)
+		var reset *quic.StatelessResetError
+		if err == nil || !retry || cc.link == nil || !errors.As(err, &reset) {
+			return err
+		}
+		d.report(endpoint, cc.link, err, false)
 	}
+}
+
+func (d *Dialer) askOnce(cc requestConn, endpoint, op, auth string, body any, out any) error {
+	defer d.release(cc.link)
 
 	var payload io.Reader
 	if body != nil {
@@ -37,21 +53,18 @@ func (d *Dialer) Ask(endpoint, op, auth string, body any, out any) error {
 	if err != nil {
 		return err
 	}
-	sign(req.Header)
+	cc.sign(req.Header)
 	update.Stamp(req.Header)
 	if auth != "" {
 		req.Header.Set(qsrv.HeaderAuth, auth)
 	}
 
 	rsp, err := cc.RoundTrip(req)
+	d.report(endpoint, cc.link, err, ctx.Err() != nil)
 	if err != nil {
-		if ctx.Err() == nil || d.missed(endpoint) {
-			d.drop(endpoint)
-		}
 		return fmt.Errorf("%s: %w", op, err)
 	}
 	defer rsp.Body.Close()
-	d.answered(endpoint)
 
 	answer, err := io.ReadAll(rsp.Body)
 	if err != nil {
@@ -62,11 +75,15 @@ func (d *Dialer) Ask(endpoint, op, auth string, body any, out any) error {
 	case http.StatusOK, http.StatusNoContent:
 	case http.StatusUnprocessableEntity:
 		var said struct {
-			Error string `json:"error"`
+			Code  fault.Code `json:"code"`
+			Error string     `json:"error"`
 		}
 		json.Unmarshal(answer, &said)
 		if said.Error == "" {
 			said.Error = rsp.Status
+		}
+		if said.Code == fault.Retired || said.Code.Admin() && op != "whoami" {
+			return fault.Errorf(said.Code, "%s: %s", op, said.Error)
 		}
 		return fmt.Errorf("%s: %s", op, said.Error)
 	default:
@@ -89,7 +106,7 @@ func (d *Dialer) Raw(endpoint, op, auth string, body any) (json.RawMessage, erro
 
 func waitFor(op string) time.Duration {
 	switch {
-	case strings.HasPrefix(op, "db."):
+	case op == "db.get" || op == "db.stage" || op == "db.apply":
 		return heavyWait
 	case op == "dns":
 		return dnsWait
@@ -112,17 +129,22 @@ const (
 )
 
 func (d *Dialer) Open(endpoint, path string) (io.ReadCloser, error) {
-	cc, sign, err := d.conn(endpoint)
+	cc, err := d.conn(endpoint)
 	if err != nil {
 		return nil, err
 	}
-	ctx, stop := context.WithTimeout(context.Background(), fetchWait)
+	ctx, cancel := context.WithTimeout(context.Background(), fetchWait)
+	stop := sync.OnceFunc(func() {
+		cancel()
+		d.release(cc.link)
+	})
+	context.AfterFunc(ctx, stop)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+endpoint+path, nil)
 	if err != nil {
 		stop()
 		return nil, err
 	}
-	sign(req.Header)
+	cc.sign(req.Header)
 	update.Stamp(req.Header)
 
 	rsp, err := cc.RoundTrip(req)

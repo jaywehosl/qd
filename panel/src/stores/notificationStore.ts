@@ -26,6 +26,7 @@ export interface LogWatchPrefs { enabled: boolean; level: string }
 export interface MaintenancePrefs {
   backupReminder: boolean;
   backupIntervalDays: number;
+  reminderSince: number;
   lastBackupAt: number;
 }
 
@@ -55,6 +56,7 @@ const DEFAULT_LOGWATCH: LogWatchPrefs = { enabled: false, level: 'warning' };
 const DEFAULT_MAINTENANCE: MaintenancePrefs = {
   backupReminder: true,
   backupIntervalDays: 7,
+  reminderSince: 0,
   lastBackupAt: 0,
 };
 
@@ -209,6 +211,8 @@ export function recordToast(severity: Severity, text: string): void {
 export function pushEvent(severity: Severity, text: string, dedupKey?: string): string {
   if (!text) return '';
   if (dedupKey && state.active.some((r) => r.key === dedupKey)) return '';
+  if (/\b[AC]\d{3}\b/.test(text) && state.active.some((r) =>
+    r.text === text && r.severity === severity && Date.now() - r.ts < 300000)) return '';
   const full: NotifRecord = { id: newId(), ts: Date.now(), key: dedupKey, severity, text, source: 'event' };
   const active = [full, ...state.active].slice(0, ACTIVE_CAP);
   const history = [full, ...state.history].slice(0, HISTORY_CAP);
@@ -262,7 +266,12 @@ export function setSensorThreshold(key: SensorKey, threshold: number): void {
 }
 
 export function setBackupReminderEnabled(enabled: boolean): void {
-  commit({ ...state, maintenance: { ...state.maintenance, backupReminder: enabled } });
+  const active = enabled ? state.active : state.active.filter((r) => r.key !== 'backup-overdue');
+  commit({ ...state, active, maintenance: { ...state.maintenance, backupReminder: enabled } });
+}
+export function startBackupReminder(): void {
+  if (state.maintenance.reminderSince || state.maintenance.lastBackupAt) return;
+  commit({ ...state, maintenance: { ...state.maintenance, reminderSince: Date.now() } });
 }
 export function setBackupReminderInterval(days: number): void {
   if (!Number.isFinite(days) || days < 1) return;

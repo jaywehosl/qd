@@ -1,6 +1,8 @@
 import { unit } from '@/lib/unit';
+import FirstServer from './FirstServer';
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
+import { ClientFault, noticeText } from '@/lib/notice';
 import { useQuery } from '@tanstack/react-query';
 import { SnippetsOutlined } from '@ant-design/icons';
 
@@ -113,6 +115,33 @@ const rate = shortBits;
 
 let cheered = '';
 
+async function clipboardLink(signal: AbortSignal) {
+  const host = phone();
+  if (host?.clipboard) return host.clipboard().trim();
+
+  let failure: unknown;
+  try {
+    const text = (await navigator.clipboard.readText()).trim();
+    if (text) return text;
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== 'NotAllowedError') throw error;
+    failure = error;
+  }
+  if (signal.aborted) return '';
+  const access = await navigator.permissions?.query({ name: 'clipboard-read' as PermissionName }).catch(() => undefined);
+  if (access?.state !== 'granted') {
+    if (failure) throw failure;
+    return '';
+  }
+  for (let i = 0; i < 10; i++) {
+    await new Promise<void>((done) => window.setTimeout(done, 50));
+    if (signal.aborted || document.hidden || access.state !== 'granted') return '';
+    if (document.hasFocus()) return (await navigator.clipboard.readText()).trim();
+  }
+  if (failure) throw failure;
+  return '';
+}
+
 export default function ConnectScreen({
   state, onConnect, onDisconnect, onEgress, onAdblock, onRefresh, onImport, onSettle, onStage, refreshing,
 }: ConnectScreenProps) {
@@ -130,8 +159,11 @@ export default function ConnectScreen({
   const [desktop, setDesktop] = useState(true);
   const [ring, setRing] = useState(0);
   const [uri, setUri] = useState('');
+  const [first, setFirst] = useState(false);
   const [trouble, setTrouble] = useState('');
   const field = useRef<HTMLInputElement>(null);
+  const reading = useRef<AbortController | null>(null);
+  const importing = useRef(false);
   const root = useRef<HTMLDivElement>(null);
   const tempo = useCallback(
     () => (root.current ? parseFloat(getComputedStyle(root.current).getPropertyValue('--cx-t')) || 1 : 1),
@@ -223,12 +255,12 @@ export default function ConnectScreen({
     return () => window.clearTimeout(id);
   }, [pulse, tempo]);
 
-  const [at, setAt] = useState(state.connected ? 1 : 0);
-  const [spread, setSpread] = useState(state.egress && state.connected ? 1 : 0);
-
-  const aim = useRef(state.connected ? 1 : 0);
-  const spreadAim = useRef(state.egress && state.connected ? 1 : 0);
-  const held = useRef(false);
+  const [going, setGoing] = useState(false);
+  const exiting = state.egress && state.allowExit !== false;
+  const goal = state.connected ? 1 : busy && !going ? GATE : 0;
+  const spreadGoal = exiting && state.connected ? 1 : 0;
+  const [{ at, spread }, setMotion] = useState({ at: goal, spread: spreadGoal });
+  const motion = useRef({ at, spread });
 
   const { data: nodes = [] } = useQuery({
     queryKey: ['client', 'nodes'],
@@ -249,7 +281,6 @@ export default function ConnectScreen({
     enabled: state.connected,
   });
 
-  const exiting = state.egress && state.allowExit !== false;
   const road = state.connected && state.road
     ? t(`client.connect.road.${state.road}`, { defaultValue: state.road }) + (exiting ? '+H3' : '')
     : '';
@@ -257,68 +288,49 @@ export default function ConnectScreen({
   if (state.node?.name) lastNode.current = state.node.name;
 
   useEffect(() => {
-    aim.current = state.connected ? 1 : 0;
-    if (state.connected) held.current = false;
-  }, [state.connected]);
-
-  useEffect(() => {
-    spreadAim.current = exiting && state.connected ? 1 : 0;
-  }, [exiting, state.connected]);
-
-  useEffect(() => {
-    let frame = 0;
-    let last = 0;
+    if (motion.current.at === goal && motion.current.spread === spreadGoal) return;
+    let last = performance.now();
 
     const tick = (now: number) => {
-      frame = requestAnimationFrame(tick);
-      const gap = last === 0 ? 0 : Math.min((now - last) / 1000, 0.25);
+      const gap = Math.max(0, Math.min((now - last) / 1000, 0.25));
       last = now;
-      if (gap === 0) return;
-
-      setAt((prev) => {
-        const goal = held.current ? GATE : aim.current;
-        if (Math.abs(goal - prev) < 0.0005) return goal;
-        const pace = prev < GATE ? GATE / RISE : (1 - GATE) / FINISH;
-        const move = pace * gap;
-        return goal > prev ? Math.min(goal, prev + move) : Math.max(goal, prev - move * 1.25);
-      });
-
-      setSpread((prev) => {
-        const goal = spreadAim.current;
-        if (prev === goal) return prev;
-        const move = gap / SPLIT;
-        return goal > prev ? Math.min(goal, prev + move) : Math.max(goal, prev - move);
-      });
+      const prev = motion.current;
+      const move = (prev.at < GATE ? GATE / RISE : (1 - GATE) / FINISH) * gap;
+      const next = {
+        at: goal > prev.at ? Math.min(goal, prev.at + move) : Math.max(goal, prev.at - move * 1.25),
+        spread: spreadGoal > prev.spread
+          ? Math.min(spreadGoal, prev.spread + gap / SPLIT)
+          : Math.max(spreadGoal, prev.spread - gap / SPLIT),
+      };
+      motion.current = next;
+      setMotion(next);
+      if (next.at !== goal || next.spread !== spreadGoal) frame = requestAnimationFrame(tick);
     };
 
-    frame = requestAnimationFrame(tick);
+    let frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, []);
+  }, [goal, spreadGoal]);
 
-  const [going, setGoing] = useState(false);
   const toggleTunnel = useCallback(async () => {
     setBusy(true);
     setGoing(state.connected);
-    if (!state.connected) held.current = true;
     try {
       await (state.connected ? onDisconnect() : onConnect());
     } finally {
-      held.current = false;
       setBusy(false);
       setGoing(false);
     }
   }, [state.connected, onConnect, onDisconnect]);
 
   const flipEgress = useCallback(async () => {
-    const next = await onEgress(!state.egress);
-    if (!next) toast.error(t('client.connect.exitRefused'));
-  }, [onEgress, state.egress, t]);
+    await onEgress(!state.egress);
+  }, [onEgress, state.egress]);
 
   const startUpdate = useCallback(async () => {
     setStarting(true);
     const msg = await runUpdate();
     setStarting(false);
-    if (!msg?.success) toast.error(msg?.msg || t('client.update.failed'));
+    if (!msg?.success) toast.error(msg?.code || msg?.msg || t('client.update.failed'));
   }, [runUpdate, t]);
 
   const putOff = useCallback(async () => {
@@ -354,24 +366,36 @@ export default function ConnectScreen({
 
   const submit = async (value: string) => {
     const link = value.trim();
-    if (!link || phase !== 'import') return;
+    if (phase !== 'import' || importing.current) return;
+    reading.current?.abort();
+    if (!/^qd:\/\//i.test(link)) {
+      setTrouble(t('client.import.expected'));
+      return;
+    }
+    importing.current = true;
+    setUri(link);
     setTrouble('');
     setStage('getting');
-    const [next] = await Promise.all([onImport(link), wait(GETTING)]);
-    if (next) {
-      await onSettle();
-      setUri('');
-    } else {
-      setTrouble(t('client.import.failed'));
+    try {
+      const [next] = await Promise.all([onImport(link), wait(GETTING)]);
+      if (next) {
+        await onSettle();
+        setUri('');
+      } else {
+        setTrouble(t('client.import.failed'));
+      }
+    } catch (error) {
+      setTrouble(error instanceof ClientFault ? error.message : t('client.import.failed'));
+    } finally {
+      importing.current = false;
+      setStage('idle');
     }
-    setStage('idle');
   };
   const submitRef = useRef(submit);
   submitRef.current = submit;
 
   const adopt = (link: string) => {
     if (phase === 'import') {
-      setUri(link);
       void submit(link);
       return;
     }
@@ -392,28 +416,35 @@ export default function ConnectScreen({
   }, []);
 
   const fromClipboard = async () => {
+    if (phase !== 'import' || importing.current || reading.current) return;
+    const request = new AbortController();
+    reading.current = request;
     try {
-      const host = phone();
-      const text = (host?.clipboard ? host.clipboard() : await navigator.clipboard.readText()).trim();
-      if (!text) return;
-      setUri(text);
-      void submit(text);
+      const text = await clipboardLink(request.signal);
+      if (!request.signal.aborted) void submitRef.current(text);
     } catch {
-      setTrouble(t('client.import.clipboardDenied'));
+      if (!request.signal.aborted) setTrouble(t('client.import.clipboardDenied'));
+    } finally {
+      if (reading.current === request) reading.current = null;
     }
   };
 
   useEffect(() => {
     if (phase !== 'import') return undefined;
     const onPaste = (e: ClipboardEvent) => {
+      if (e.defaultPrevented || (e.target instanceof HTMLElement && e.target !== field.current &&
+        (e.target.isContentEditable || e.target.matches('input, textarea')))) return;
       const text = (e.clipboardData?.getData('text') ?? '').trim();
       if (!text) return;
       e.preventDefault();
-      setUri(text);
       void submitRef.current(text);
     };
     window.addEventListener('paste', onPaste);
-    return () => window.removeEventListener('paste', onPaste);
+    return () => {
+      reading.current?.abort();
+      reading.current = null;
+      window.removeEventListener('paste', onPaste);
+    };
   }, [phase]);
 
   const mounted = useRef(false);
@@ -469,6 +500,12 @@ export default function ConnectScreen({
   return (
     <div className="cx" ref={root}>
       <section className="cx-card cx-head" style={headEase}>
+        {first && <FirstServer onClose={() => setFirst(false)} onDone={() => {
+          setFirst(false);
+          setTrouble('');
+          setUri('');
+          void onSettle();
+        }} />}
         <div className={`cx-head__row${slide('normal')}${tag === 'node' ? ' is-node' : ''}`} aria-hidden={headState !== 'normal'}>
           <span className="cx-tag cx-reel" style={tagEase}>
             <span className={slideTag('ready')}>{t('client.connect.ready')}</span>
@@ -511,7 +548,10 @@ export default function ConnectScreen({
           {t('client.setup.installedHead')}
         </div>
         <div className={`cx-head__say${slide('import')}`} aria-hidden={headState !== 'import'}>
-          {t('client.import.head')}
+          <div className="ssh-entry">
+            <span>{t('client.import.head')}</span>
+            <button type="button" disabled={headState !== 'import'} onClick={() => setFirst(true)}>{t('pages.nodes.ssh.firstButton')}</button>
+          </div>
         </div>
         <div className={`cx-head__say${slide('getting')}`} aria-hidden={headState !== 'getting'}>
           {t('client.import.gettingHead')}
@@ -600,7 +640,7 @@ export default function ConnectScreen({
           <p className="cx-notice__text">
             {t(required ? 'client.update.requiredText' : 'client.update.availableText')}
           </p>
-          {upd?.error && <p className="cx-notice__error">{upd.error}</p>}
+          {upd?.error && <p className="cx-notice__error">{noticeText(upd.error, t)}</p>}
         </div>
 
         <div className={`cx-notice${installing ? ' is-shown' : ''}`} aria-hidden={!installing}>
@@ -683,7 +723,12 @@ export default function ConnectScreen({
                     enterKeyHint="go"
                     disabled={phase !== 'import'}
                     tabIndex={phase === 'import' ? 0 : -1}
-                    onChange={(e) => { setUri(e.target.value); setTrouble(''); }}
+                    onChange={(e) => {
+                      reading.current?.abort();
+                      reading.current = null;
+                      setUri(e.target.value);
+                      setTrouble('');
+                    }}
                     onKeyDown={(e) => { if (e.key === 'Enter') void submit(uri); }}
                   />
                   <button

@@ -1,71 +1,41 @@
 import { useCallback, useEffect, useMemo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { getMessage } from '@/utils/messageBus';
 import { useAllSettings } from '@/api/queries/useAllSettings';
-import { AllSettingSchema } from '@/schemas/setting';
-import { SettingsControllerContext, type SettingsControllerValue } from '@/layouts/settings-controller-context';
+import { SettingDraftSchema } from '@/schemas/setting';
+import { SettingsControllerContext } from '@/layouts/settings-controller-context';
 
 export function SettingsControllerProvider({ children }: { children: ReactNode }) {
   const { t } = useTranslation();
-  const message = getMessage();
-  const {
-    allSetting,
-    originalSetting,
-    updateSetting,
-    commitSetting,
-    fetched,
-    spinning,
-    setSpinning,
-    saveDisabled,
-    saveAll,
-  } = useAllSettings();
+  const settings = useAllSettings();
+  const { allSetting, saveAll, spinning, conflicts, paused, saveDisabled, fetched } = settings;
 
-  const executeSave = useCallback(async () => {
-    setSpinning(true);
-    try {
-      await saveAll();
-    } finally {
-      setSpinning(false);
+  const invalid = useMemo(() => {
+    if (saveDisabled) return '';
+    const issue = SettingDraftSchema.safeParse(allSetting).error?.issues[0];
+    if (!issue) return '';
+    if (issue.code === 'custom' || issue.message === 'emptyPool') {
+      return t('pages.settings.' + issue.message);
     }
-  }, [saveAll, setSpinning]);
+    const key = issue.path.join('.');
+    const field = t('pages.index.fields.' + key, { defaultValue: t('pages.settings.' + key, { defaultValue: key }) });
+    if (issue.code === 'too_small') return t('pages.settings.minimum', { field, value: issue.minimum });
+    if (issue.code === 'too_big') return t('pages.settings.maximum', { field, value: issue.maximum });
+    return t('pages.settings.invalidValue', { field });
+  }, [saveDisabled, allSetting, t]);
 
   const requestSave = useCallback(() => {
-    const result = AllSettingSchema.safeParse(allSetting);
-    if (!result.success) {
-      const issue = result.error.issues[0];
-      const fieldPath = issue?.path.join('.') ?? 'value';
-      const msgKey = issue?.message ?? 'somethingWentWrong';
-      message.error(`${fieldPath}: ${t(msgKey, { defaultValue: msgKey })}`);
-      return;
-    }
-    void executeSave();
-  }, [allSetting, message, t, executeSave]);
+    if (!invalid) void saveAll();
+  }, [invalid, saveAll]);
 
   useEffect(() => {
-    if (saveDisabled) return undefined;
-    const id = window.setTimeout(() => { requestSave(); }, 600);
+    if (!fetched || saveDisabled || invalid || spinning || paused || conflicts.length) return;
+    const id = window.setTimeout(requestSave, 600);
     return () => window.clearTimeout(id);
-  }, [saveDisabled, requestSave]);
-
-  const value = useMemo<SettingsControllerValue>(() => ({
-    allSetting,
-    originalSetting,
-    updateSetting,
-    commitSetting,
-    fetched,
-    spinning,
-    setSpinning,
-    saveDisabled,
-    dirty: !saveDisabled,
-    requestSave,
-  }), [
-    allSetting, originalSetting, updateSetting, commitSetting, fetched, spinning, setSpinning,
-    saveDisabled, requestSave,
-  ]);
+  }, [fetched, saveDisabled, invalid, spinning, paused, conflicts.length, requestSave]);
 
   return (
-    <SettingsControllerContext.Provider value={value}>
+    <SettingsControllerContext.Provider value={{ ...settings, dirty: !saveDisabled, invalid, requestSave }}>
       {children}
     </SettingsControllerContext.Provider>
   );
